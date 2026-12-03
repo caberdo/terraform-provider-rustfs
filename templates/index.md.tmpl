@@ -57,7 +57,7 @@ in detail, including the complete resource and data source tables.
   API v3 (`/rustfs/admin/v3`), both with SigV4-signed requests.
 - Terraform 1.0 or later is required (plugin protocol 6.0); the provider is also available for
   OpenTofu.
-- CI exercises the acceptance suite against RustFS `1.0.1`, `1.0.2`, `1.0.3`, `1.0.4`, `1.0.5`, `1.0.6` and `latest`; see
+- CI exercises the acceptance suite against RustFS `1.0.1`, `1.0.3`, `1.0.4`, `1.0.5`, `1.0.6`, `1.0.7` and `latest`; see
   [`.github/rustfs-versions.txt`](https://github.com/caberdo/terraform-provider-rustfs/blob/main/.github/rustfs-versions.txt).
 - Capabilities that depend on server-side sub-systems - KMS (`rustfs_kms_key`), LDAP
   (`rustfs_ldap_*`), storage tiers and ILM (`rustfs_tier`, `rustfs_rebalance`), audit
@@ -68,7 +68,7 @@ in detail, including the complete resource and data source tables.
 
 ### Supported RustFS versions
 
-| Capability | Provider types | `1.0.1` | `1.0.2` | `1.0.3` | `1.0.4` | `1.0.5` | `1.0.6` |
+| Capability | Provider types | `1.0.1` | `1.0.3` | `1.0.4` | `1.0.5` | `1.0.6` | `1.0.7` |
 |---|---|:--:|:--:|:--:|:--:|:--:|:--:|
 | S3 API and admin API v3 routes (buckets, IAM, quotas, replication, tiers, targets, config, health, info, …) | every resource and data source not listed below | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | S3 Tables catalog switch — `PUT`/`GET /iceberg/v1/buckets/{bucket}` | `rustfs_table_bucket` create and read | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -83,10 +83,11 @@ in detail, including the complete resource and data source tables.
 unimplemented; the resource reports the route and the required `1.0.2` version.
 
 `1.0.3` is a console-only update: it ships the same server code as `1.0.2`, so its server
-capabilities are identical. `1.0.4`, `1.0.5` and `1.0.6` are full server releases; the `1.0.5` cells
-were verified live on 2026-11-11 and the `1.0.6` cells on 2026-11-24 (metrics still answers `501`,
-OIDC answers `200`, the recovery and TLS routes are present, and the S3 Tables read reports
-`disable-supported`), while `1.0.4` was not re-probed and repeats the `1.0.3` values. A ❌ means
+capabilities are identical. `1.0.4`, `1.0.5`, `1.0.6` and `1.0.7` are full server releases; the
+`1.0.5` cells were verified live on 2026-11-11 and the `1.0.6` cells on 2026-11-24 (metrics still
+answers `501`, OIDC answers `200`, the recovery and TLS routes are present, and the S3 Tables read
+reports `disable-supported`), while `1.0.4` was not re-probed and repeats the `1.0.3` values. The
+`1.0.7` column repeats the `1.0.6` values. A ❌ means
 the route is registered but not implemented (see below); the data source fails with a diagnostic
 naming the route and the server version instead of the raw error payload, and destroying
 `rustfs_table_bucket` on `1.0.1` warns, names the route and drops the resource from state.

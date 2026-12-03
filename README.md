@@ -24,7 +24,7 @@ cluster health all live in the same Terraform state as the rest of your infrastr
 | | |
 |---|---|
 | 🎯 **Broadest RustFS coverage** | Buckets, IAM (users, groups, policies, service accounts, LDAP), KMS keys, quotas, bucket + site replication, storage tiers and ILM, audit and notification targets, durability, module switches, cluster health, metrics and diagnostics |
-| 🧪 **Tested against real servers** | Unit tests for every client method and resource lifecycle path (four fuzz targets replay a committed seed corpus), plus acceptance tests against RustFS in Docker on a version matrix (`1.0.1`, `1.0.2`, `1.0.3`, `1.0.4`, `1.0.5`, `1.0.6` and `latest`) |
+| 🧪 **Tested against real servers** | Unit tests for every client method and resource lifecycle path (four fuzz targets replay a committed seed corpus), plus acceptance tests against RustFS in Docker on a version matrix (`1.0.1`, `1.0.3`, `1.0.4`, `1.0.5`, `1.0.6`, `1.0.7` and `latest`) |
 | 🔐 **Verifiable supply chain** | GPG-signed release tags, signed `SHA256SUMS`, SLSA build provenance for every artifact, SPDX SBOM and the Terraform registry manifest in every release |
 | 🚚 **Drop-in successor** | 12 of the 16 resources of `weinmann-emt/rustfs` migrate with **zero** config changes, 1 has a rename, 3 need a small edit — see [Migrating](#migrating-from-weinmann-emtrustfs) |
 | ⚡ **Modern internals** | terraform-plugin-framework (plugin protocol 6.0), AWS SDK for Go v2, Go 1.27, Docker/Podman acceptance harness |
@@ -100,16 +100,16 @@ terraform apply                                              # with RUSTFS_ENDPO
 | | |
 |---|---|
 | Terraform | 1.0 or later (plugin protocol 6.0); also available for [OpenTofu](https://search.opentofu.org/provider/caberdo/rustfs) |
-| RustFS | Acceptance-tested against `1.0.1`, `1.0.2`, `1.0.3`, `1.0.4`, `1.0.5`, `1.0.6` and `latest` — see the [version matrix](#supported-rustfs-versions) and [`.github/rustfs-versions.txt`](./.github/rustfs-versions.txt) |
+| RustFS | Acceptance-tested against `1.0.1`, `1.0.3`, `1.0.4`, `1.0.5`, `1.0.6`, `1.0.7` and `latest` — see the [version matrix](#supported-rustfs-versions) and [`.github/rustfs-versions.txt`](./.github/rustfs-versions.txt) |
 | Go (to build from source) | 1.27.4 |
 
 ### Supported RustFS versions
 
-CI runs the acceptance suite against RustFS `1.0.1`, `1.0.2`, `1.0.3`, `1.0.4`, `1.0.5`, `1.0.6` and `latest`
+CI runs the acceptance suite against RustFS `1.0.1`, `1.0.3`, `1.0.4`, `1.0.5`, `1.0.6`, `1.0.7` and `latest`
 ([`.github/rustfs-versions.txt`](./.github/rustfs-versions.txt)). The provider does not enforce a
 server version up front; it reports a capability gap when a route it needs is unavailable.
 
-| Capability | Provider types | `1.0.1` | `1.0.2` | `1.0.3` | `1.0.4` | `1.0.5` | `1.0.6` |
+| Capability | Provider types | `1.0.1` | `1.0.3` | `1.0.4` | `1.0.5` | `1.0.6` | `1.0.7` |
 |---|---|:--:|:--:|:--:|:--:|:--:|:--:|
 | S3 API and admin API v3 routes (buckets, IAM, quotas, replication, tiers, targets, config, health, info, …) | every resource and data source not listed below | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | S3 Tables catalog switch — `PUT`/`GET /iceberg/v1/buckets/{bucket}` | `rustfs_table_bucket` create and read | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -124,10 +124,11 @@ server version up front; it reports a capability gap when a route it needs is un
 unimplemented; the resource reports the route and the required `1.0.2` version.
 
 `1.0.3` is a console-only update: it ships the same server code as `1.0.2`, so its server
-capabilities are identical. `1.0.4`, `1.0.5` and `1.0.6` are full server releases; the `1.0.5` cells
-were verified live on 2026-11-11 and the `1.0.6` cells on 2026-11-24 (metrics still answers `501`,
-OIDC answers `200`, the recovery and TLS routes are present, and the S3 Tables read reports
-`disable-supported`), while `1.0.4` was not re-probed and repeats the `1.0.3` values. A ❌ means
+capabilities are identical. `1.0.4`, `1.0.5`, `1.0.6` and `1.0.7` are full server releases; the
+`1.0.5` cells were verified live on 2026-11-11 and the `1.0.6` cells on 2026-11-24 (metrics still
+answers `501`, OIDC answers `200`, the recovery and TLS routes are present, and the S3 Tables read
+reports `disable-supported`), while `1.0.4` was not re-probed and repeats the `1.0.3` values. The
+`1.0.7` column repeats the `1.0.6` values. A ❌ means
 the route is registered but not implemented (see below); the data source fails with a diagnostic
 naming the route and the server version instead of the raw error payload, and destroying
 `rustfs_table_bucket` on `1.0.1` warns, names the route and drops the resource from state.
@@ -449,7 +450,7 @@ registered to the releasing account.
 The suite covers every `pkg/rustfs` client method and every resource lifecycle path. Four fuzz
 targets replay their committed seed corpus, and the live CRUD tests skip themselves when
 `RUSTFS_ENDPOINT` is unset. Acceptance tests run against real RustFS servers on the
-`.github/rustfs-versions.txt` matrix (`1.0.1`, `1.0.2`, `1.0.3`, `1.0.4`, `1.0.5`, `1.0.6` and `latest`); a few skip when the
+`.github/rustfs-versions.txt` matrix (`1.0.1`, `1.0.3`, `1.0.4`, `1.0.5`, `1.0.6`, `1.0.7` and `latest`); a few skip when the
 server cannot provide what they need (no LDAP identity provider is configurable on RustFS `1.0.x`,
 a single-pool deployment has nothing to rebalance, and the metrics stream is not implemented). CI
 runs the unit tests with `-race`, then the acceptance matrix; the acceptance job merges both
