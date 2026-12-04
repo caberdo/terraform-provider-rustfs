@@ -1,5 +1,27 @@
 ## Unreleased
 
+## [0.11.0] - 2026-12-04
+
+BUG FIXES:
+- The acceptance fixture installs Terraform with `wget -t 3` instead of the curl-only
+  `--retry`/`--retry-delay` options. A fresh `make testacc-docker` or `make testacc-matrix`
+  run on a host without a cached Terraform binary now downloads it instead of failing with
+  `wget: unrecognized option '--retry-delay'`.
+
+CHORES:
+- Add RustFS `1.0.6` to the acceptance matrix. The provider has no version-specific
+  behaviour change for it: the release is a maintenance update (MRF queueing, scanner
+  usage convergence), and the capability table's `1.0.6` column repeats the `1.0.5`
+  values after a live verification.
+- The CI, release and coverage tooling moves to `caberdo/terraform-provider-kit` at `v0.17.0`.
+  Its weekly maintenance check no longer asks the supported-versions matrix for stable releases below
+  the declared support floor, so a young support window no longer produces a version-matrix issue that
+  cannot be fixed without testing releases the provider does not support.
+- Add RustFS `1.0.7` to the acceptance matrix and drop `1.0.2`, which falls outside
+  the newest five stable releases the matrix covers. The provider has no
+  version-specific behaviour change for `1.0.7`: the capability table's `1.0.7`
+  column repeats the `1.0.6` values.
+
 ## [0.10.0] - 2026-11-17
 
 CHORES:
