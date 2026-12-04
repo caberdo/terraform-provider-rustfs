@@ -54,7 +54,7 @@ terraform {
   required_providers {
     rustfs = {
       source  = "caberdo/rustfs"
-      version = "~> 0.10"
+      version = "~> 0.11"
     }
   }
 }
@@ -357,7 +357,7 @@ configuration change.
      required_providers {
        rustfs = {
          source  = "caberdo/rustfs"
-         version = "~> 0.10"
+         version = "~> 0.11"
        }
      }
    }
