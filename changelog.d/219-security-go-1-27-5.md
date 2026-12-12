@@ -1,0 +1,1 @@
+Build the provider with Go 1.27.5 and `golang.org/x/net` v0.64.0, which fix GO-2026-7052, GO-2026-7051, GO-2026-7049 and GO-2026-7038 in `net/http`, HTTP/2 and `encoding/json`. `govulncheck` reports the Go 1.27.4 standard library on every pull request. Building from source now needs Go 1.27.5; `GOTOOLCHAIN=auto` fetches it automatically.
