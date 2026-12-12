@@ -40,6 +40,14 @@ func TestBucketReplicationResourceSchema(t *testing.T) {
 		}
 	}
 
+	role, ok := attrs["role"].(schema.StringAttribute)
+	if !ok {
+		t.Fatal("role attribute is not a StringAttribute")
+	}
+	if !role.Optional || !role.Computed {
+		t.Error("role must be Optional and Computed: it is a legacy S3 element RustFS accepts empty, and the server reports it back")
+	}
+
 	rule, ok := attrs["rule"].(schema.ListNestedAttribute)
 	if !ok {
 		t.Fatal("rule attribute is not a ListNestedAttribute")
@@ -133,6 +141,43 @@ func TestBuildReplicationConfig_basic(t *testing.T) {
 	}
 	if aws.ToString(rule.Destination.Bucket) != "arn:aws:s3:::dest" {
 		t.Errorf("unexpected dest: %s", aws.ToString(rule.Destination.Bucket))
+	}
+}
+
+// TestBuildReplicationConfig_roleless pins the AWS SDK contract: Role must be a
+// non-nil pointer even when the configuration omits it, because
+// validateReplicationConfiguration rejects a nil Role. RustFS accepts the empty
+// element and routes replication by the rule destinations instead.
+func TestBuildReplicationConfig_roleless(t *testing.T) {
+	for name, role := range map[string]types.String{
+		"null":    types.StringNull(),
+		"empty":   types.StringValue(""),
+		"unknown": types.StringUnknown(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			plan := bucketReplicationResourceModel{
+				Bucket: types.StringValue("source-bucket"),
+				Role:   role,
+				Rule: []bucketReplicationRuleModel{{
+					Status: types.StringValue("Enabled"),
+					Destination: &bucketReplicationDestinationModel{
+						Bucket: types.StringValue("arn:minio:replication::peer:replica"),
+					},
+				}},
+			}
+
+			cfg := buildReplicationConfig(plan)
+
+			if cfg.Role == nil {
+				t.Fatal("Role must stay non-nil for the AWS SDK validator")
+			}
+			if got := aws.ToString(cfg.Role); got != "" {
+				t.Errorf("expected empty role, got %q", got)
+			}
+			if got := aws.ToString(cfg.Rules[0].Destination.Bucket); got != "arn:minio:replication::peer:replica" {
+				t.Errorf("destination must carry the target ARN, got %q", got)
+			}
+		})
 	}
 }
 
