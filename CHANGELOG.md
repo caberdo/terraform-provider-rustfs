@@ -1,5 +1,13 @@
 ## Unreleased
 
+## [0.11.1] - 2026-12-12
+
+IMPROVEMENTS:
+- `rustfs_bucket_replication` no longer requires `role` to name an IAM role: the attribute is now optional and may be left empty. RustFS never assumes the value; it identifies a replication destination by the ARN of a remote target registered on the source bucket, named in `rule.destination.bucket`. A non-empty, non-IAM value is still sent as the legacy S3 single-target ARN, so existing configurations keep working. The schema description and the example now explain the field.
+
+SECURITY:
+- Build the provider with Go 1.27.5 and `golang.org/x/net` v0.64.0, which fix GO-2026-7052, GO-2026-7051, GO-2026-7049 and GO-2026-7038 in `net/http`, HTTP/2 and `encoding/json`. `govulncheck` reports the Go 1.27.4 standard library on every pull request. Building from source now needs Go 1.27.5; `GOTOOLCHAIN=auto` fetches it automatically.
+
 ## [0.11.0] - 2026-12-04
 
 BUG FIXES:
