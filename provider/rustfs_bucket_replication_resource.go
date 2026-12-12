@@ -136,8 +136,14 @@ func (r *BucketReplicationResource) Schema(_ context.Context, _ resource.SchemaR
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"role": schema.StringAttribute{
-				Required:    true,
-				Description: "Amazon Resource Name (ARN) of the IAM role RustFS assumes when replicating objects.",
+				Optional: true,
+				Computed: true,
+				Description: "Legacy S3 ReplicationConfiguration.Role element. RustFS does not assume an IAM role; " +
+					"the element exists because the S3 API requires it and RustFS accepts it empty. Leave it empty " +
+					"and name the destination with the ARN of a remote target registered on the source bucket " +
+					"(rustfs_remote_target.arn) in rule.destination.bucket. A non-empty value that is not an IAM " +
+					"role ARN is treated by RustFS as a legacy single-target ARN: it must match a registered " +
+					"remote target and may address only one destination.",
 			},
 			"token": schema.StringAttribute{
 				Optional:    true,

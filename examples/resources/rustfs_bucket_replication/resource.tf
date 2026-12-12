@@ -1,12 +1,39 @@
-# Replicate objects under "logs/" with delete-marker handling, overwriting the
-# destination storage class and replicating with SSE-KMS.
+# Replication to a second RustFS deployment. RustFS identifies the destination
+# by the ARN of a remote target registered on the source bucket; the legacy S3
+# `role` element is sent empty and never names an IAM role.
 resource "rustfs_bucket" "source" {
   name = "source-bucket"
 }
 
+resource "rustfs_bucket" "replica" {
+  name = "replica-bucket"
+}
+
+resource "rustfs_bucket_versioning" "source" {
+  bucket = rustfs_bucket.source.name
+  status = "Enabled"
+}
+
+resource "rustfs_bucket_versioning" "replica" {
+  bucket = rustfs_bucket.replica.name
+  status = "Enabled"
+}
+
+resource "rustfs_remote_target" "replica" {
+  bucket        = rustfs_bucket.source.name
+  target_bucket = rustfs_bucket.replica.name
+  endpoint      = "https://replica.example.com:9000"
+  access_key    = "replicauser"
+  secret_key    = "replicasecret"
+  depends_on    = [rustfs_bucket_versioning.source, rustfs_bucket_versioning.replica]
+}
+
 resource "rustfs_bucket_replication" "example" {
   bucket = rustfs_bucket.source.name
-  role   = "arn:minio:replication::id:source-bucket"
+
+  # Legacy S3 ReplicationConfiguration.Role. RustFS does not assume an IAM
+  # role, and each rule below names its target in destination.bucket.
+  role = ""
 
   rule = [
     {
@@ -27,29 +54,9 @@ resource "rustfs_bucket_replication" "example" {
       }
 
       destination = {
-        bucket        = "arn:aws:s3:::dest-bucket"
-        storage_class = "STANDARD"
-
-        encryption_configuration = {
-          replica_kms_key_id = "arn:aws:kms:us-east-1:123456789012:key/abcd"
-        }
+        bucket = rustfs_remote_target.replica.arn
       }
-    }
-  ]
-}
-
-# A cross-account rule with tag-based filtering, source selection criteria and
-# replication time control (RTC) with metrics.
-resource "rustfs_bucket" "source_advanced" {
-  name = "source-advanced-bucket"
-}
-
-resource "rustfs_bucket_replication" "advanced" {
-  bucket             = rustfs_bucket.source_advanced.name
-  role               = "arn:minio:replication::id:source-advanced-bucket"
-  checksum_algorithm = "SHA256"
-
-  rule = [
+    },
     {
       id       = "replicate-tagged"
       priority = 10
@@ -70,35 +77,11 @@ resource "rustfs_bucket_replication" "advanced" {
         replica_modifications = {
           status = "Enabled"
         }
-        sse_kms_encrypted_objects = {
-          status = "Enabled"
-        }
       }
 
       destination = {
-        bucket        = "arn:aws:s3:::dest-advanced-bucket"
-        account       = "111122223333"
-        storage_class = "STANDARD_IA"
-        access_control_translation = {
-          owner = "Destination"
-        }
-
-        metrics = {
-          status = "Enabled"
-
-          event_threshold = {
-            minutes = 15
-          }
-        }
-
-        replication_time = {
-          status = "Enabled"
-
-          time = {
-            minutes = 15
-          }
-        }
+        bucket = rustfs_remote_target.replica.arn
       }
-    }
+    },
   ]
 }
