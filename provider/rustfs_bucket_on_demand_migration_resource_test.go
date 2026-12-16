@@ -205,6 +205,110 @@ func TestBucketOnDemandMigrationResourcePlanAndConfigDecodeOmittedBlocks(t *test
 	}
 }
 
+func TestBucketOnDemandMigrationResourceValidateConfigOmittedBlocks(t *testing.T) {
+	ctx := context.Background()
+	r := NewBucketOnDemandMigrationResource()
+	sch := resourceSchemaOf(t, r)
+	objectType, ok := sch.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatalf("schema Terraform type is %T, want tftypes.Object", sch.Type().TerraformType(ctx))
+	}
+	sourceType := objectType.AttributeTypes["source"].(tftypes.Object)
+	credentialsType := sourceType.AttributeTypes["credentials"].(tftypes.Object)
+	policyType := objectType.AttributeTypes["policy"].(tftypes.Object)
+	timeoutType := policyType.AttributeTypes["source_timeout"].(tftypes.Object)
+	filterType := objectType.AttributeTypes["filter"]
+	tlsType := sourceType.AttributeTypes["tls"]
+
+	validSource := func(overrides map[string]tftypes.Value) tftypes.Value {
+		attrs := map[string]tftypes.Value{
+			"provider":   tftypes.NewValue(tftypes.String, "minio"),
+			"endpoint":   tftypes.NewValue(tftypes.String, "https://legacy.example.com:9000"),
+			"region":     tftypes.NewValue(tftypes.String, "us-east-1"),
+			"bucket":     tftypes.NewValue(tftypes.String, "legacy-photos"),
+			"path_style": tftypes.NewValue(tftypes.String, "auto"),
+			"credentials": odmRawObjectValue(credentialsType, map[string]tftypes.Value{
+				"access_key": tftypes.NewValue(tftypes.String, "source-access"),
+				"secret_key": tftypes.NewValue(tftypes.String, "source-secret"),
+			}),
+		}
+		for name, value := range overrides {
+			attrs[name] = value
+		}
+		return odmRawObjectValue(sourceType, attrs)
+	}
+	rawConfig := func(overrides map[string]tftypes.Value) tftypes.Value {
+		attrs := map[string]tftypes.Value{
+			"bucket":  tftypes.NewValue(tftypes.String, "photos"),
+			"enabled": tftypes.NewValue(tftypes.Bool, true),
+		}
+		for name, value := range overrides {
+			attrs[name] = value
+		}
+		return odmRawObjectValue(objectType, attrs)
+	}
+
+	validCases := []struct {
+		name      string
+		overrides map[string]tftypes.Value
+	}{
+		{
+			name: "unknown filter policy and tls",
+			overrides: map[string]tftypes.Value{
+				"source": validSource(map[string]tftypes.Value{
+					"tls": tftypes.NewValue(tlsType, tftypes.UnknownValue),
+				}),
+				"filter": tftypes.NewValue(filterType, tftypes.UnknownValue),
+				"policy": tftypes.NewValue(policyType, tftypes.UnknownValue),
+			},
+		},
+		{
+			name: "known policy with unknown source_timeout",
+			overrides: map[string]tftypes.Value{
+				"source": validSource(map[string]tftypes.Value{
+					"tls": tftypes.NewValue(tlsType, tftypes.UnknownValue),
+				}),
+				"filter": tftypes.NewValue(filterType, tftypes.UnknownValue),
+				"policy": odmRawObjectValue(policyType, map[string]tftypes.Value{
+					"source_timeout": tftypes.NewValue(timeoutType, tftypes.UnknownValue),
+				}),
+			},
+		},
+		{
+			name: "omitted optional blocks are null",
+			overrides: map[string]tftypes.Value{
+				"source": validSource(nil),
+			},
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &resource.ValidateConfigResponse{}
+			r.(resource.ResourceWithValidateConfig).ValidateConfig(ctx, resource.ValidateConfigRequest{
+				Config: tfsdk.Config{Schema: sch, Raw: rawConfig(tc.overrides)},
+			}, resp)
+			requireNoDiagnostics(t, resp.Diagnostics)
+		})
+	}
+
+	t.Run("known invalid source still reports diagnostic", func(t *testing.T) {
+		raw := rawConfig(map[string]tftypes.Value{
+			"source": validSource(map[string]tftypes.Value{
+				"provider": tftypes.NewValue(tftypes.String, "s3"),
+				"endpoint": tftypes.NewValue(tftypes.String, nil),
+			}),
+			"filter": tftypes.NewValue(filterType, tftypes.UnknownValue),
+			"policy": tftypes.NewValue(policyType, tftypes.UnknownValue),
+		})
+		resp := &resource.ValidateConfigResponse{}
+		r.(resource.ResourceWithValidateConfig).ValidateConfig(ctx, resource.ValidateConfigRequest{
+			Config: tfsdk.Config{Schema: sch, Raw: raw},
+		}, resp)
+		assertErrorDiagnostic(t, resp.Diagnostics, "Missing source endpoint", "source.endpoint is required")
+	})
+}
+
 func odmTestCredentials() *odmCredentialsModel {
 	return &odmCredentialsModel{
 		AccessKey:    types.StringValue("source-access"),
