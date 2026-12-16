@@ -9,10 +9,14 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 func TestBucketOnDemandMigrationResourceSchema(t *testing.T) {
@@ -137,12 +141,125 @@ func TestBucketOnDemandMigrationResourceMetadata(t *testing.T) {
 	}
 }
 
+func odmRawObjectValue(objectType tftypes.Object, overrides map[string]tftypes.Value) tftypes.Value {
+	attrs := make(map[string]tftypes.Value, len(objectType.AttributeTypes))
+	for name, typ := range objectType.AttributeTypes {
+		attrs[name] = tftypes.NewValue(typ, nil)
+	}
+	for name, value := range overrides {
+		attrs[name] = value
+	}
+	return tftypes.NewValue(objectType, attrs)
+}
+
+func TestBucketOnDemandMigrationResourcePlanAndConfigDecodeOmittedBlocks(t *testing.T) {
+	ctx := context.Background()
+	r := NewBucketOnDemandMigrationResource()
+	sch := resourceSchemaOf(t, r)
+	objectType, ok := sch.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatalf("schema Terraform type is %T, want tftypes.Object", sch.Type().TerraformType(ctx))
+	}
+	sourceType := objectType.AttributeTypes["source"].(tftypes.Object)
+	policyType := objectType.AttributeTypes["policy"].(tftypes.Object)
+	timeoutType := policyType.AttributeTypes["source_timeout"].(tftypes.Object)
+	filterType := objectType.AttributeTypes["filter"]
+	tlsType := sourceType.AttributeTypes["tls"]
+
+	cases := map[string]map[string]tftypes.Value{
+		"filter whole object unknown": {
+			"filter": tftypes.NewValue(filterType, tftypes.UnknownValue),
+		},
+		"policy whole object unknown": {
+			"policy": tftypes.NewValue(policyType, tftypes.UnknownValue),
+		},
+		"source tls unknown": {
+			"source": odmRawObjectValue(sourceType, map[string]tftypes.Value{
+				"tls": tftypes.NewValue(tlsType, tftypes.UnknownValue),
+			}),
+		},
+		"policy source_timeout nested unknown": {
+			"policy": odmRawObjectValue(policyType, map[string]tftypes.Value{
+				"source_timeout": tftypes.NewValue(timeoutType, tftypes.UnknownValue),
+			}),
+		},
+	}
+
+	for name, overrides := range cases {
+		t.Run(name, func(t *testing.T) {
+			raw := odmRawObjectValue(objectType, overrides)
+
+			var planModel bucketOnDemandMigrationResourceModel
+			if diags := (tfsdk.Plan{Schema: sch, Raw: raw}).Get(ctx, &planModel); diags.HasError() {
+				t.Fatalf("plan decode: %v", diags)
+			}
+
+			var configModel bucketOnDemandMigrationResourceModel
+			if diags := (tfsdk.Config{Schema: sch, Raw: raw}).Get(ctx, &configModel); diags.HasError() {
+				t.Fatalf("config decode: %v", diags)
+			}
+		})
+	}
+}
+
 func odmTestCredentials() *odmCredentialsModel {
 	return &odmCredentialsModel{
 		AccessKey:    types.StringValue("source-access"),
 		SecretKey:    types.StringValue("source-secret"),
 		SessionToken: types.StringNull(),
 	}
+}
+
+func odmFilterObject(prefix, sourcePrefix types.String) types.Object {
+	return types.ObjectValueMust(odmFilterAttrTypes, map[string]attr.Value{
+		"prefix":        prefix,
+		"source_prefix": sourcePrefix,
+	})
+}
+
+func odmTLSObject(skipVerify types.Bool, caCertPEM types.String) types.Object {
+	return types.ObjectValueMust(odmTLSAttrTypes, map[string]attr.Value{
+		"skip_verify": skipVerify,
+		"ca_cert_pem": caCertPEM,
+	})
+}
+
+func odmSourceTimeoutObject(connectMS, firstByteMS, idleMS types.Int64) types.Object {
+	return types.ObjectValueMust(odmSourceTimeoutAttrTypes, map[string]attr.Value{
+		"connect_ms":    connectMS,
+		"first_byte_ms": firstByteMS,
+		"idle_ms":       idleMS,
+	})
+}
+
+func odmPolicyObject(policy odmPolicyModel) types.Object {
+	return types.ObjectValueMust(odmPolicyAttrTypes, map[string]attr.Value{
+		"head":                          policy.Head,
+		"range_get":                     policy.RangeGet,
+		"source_error":                  policy.SourceError,
+		"list_through":                  policy.ListThrough,
+		"respect_local_delete_marker":   policy.RespectLocalDeleteMarker,
+		"preserve_etag":                 policy.PreserveETag,
+		"copy_tags":                     policy.CopyTags,
+		"emit_events":                   policy.EmitEvents,
+		"negative_cache_ttl_secs":       policy.NegativeCacheTTLSecs,
+		"inline_max_bytes":              policy.InlineMaxBytes,
+		"multipart_part_size_bytes":     policy.MultipartPartSizeBytes,
+		"max_concurrent_pulls":          policy.MaxConcurrentPulls,
+		"pull_queue_capacity":           policy.PullQueueCapacity,
+		"source_timeout":                policy.SourceTimeout,
+		"bandwidth_limit_bytes_per_sec": policy.BandwidthLimitBytesPerSec,
+	})
+}
+
+func odmDecodeObject[T any](t *testing.T, object types.Object) T {
+	t.Helper()
+	var view T
+	diags := object.As(context.Background(), &view, basetypes.ObjectAsOptions{})
+	if diags.HasError() {
+		t.Fatalf("decode object: %v", diags)
+	}
+	return view
 }
 
 func odmValidPlan() *bucketOnDemandMigrationResourceModel {
@@ -159,11 +276,10 @@ func odmValidPlan() *bucketOnDemandMigrationResourceModel {
 			Bucket:      types.StringValue("legacy-photos"),
 			PathStyle:   types.StringValue("auto"),
 			Credentials: odmTestCredentials(),
+			TLS:         types.ObjectUnknown(odmTLSAttrTypes),
 		},
-		Filter: &odmFilterModel{
-			Prefix:       types.StringNull(),
-			SourcePrefix: types.StringValue("photos/"),
-		},
+		Filter: odmFilterObject(types.StringNull(), types.StringValue("photos/")),
+		Policy: types.ObjectUnknown(odmPolicyAttrTypes),
 	}
 }
 
@@ -181,16 +297,10 @@ func odmStateFromPlan(plan *bucketOnDemandMigrationResourceModel, enabled bool) 
 			Bucket:      types.StringValue("legacy-photos"),
 			PathStyle:   types.StringValue("auto"),
 			Credentials: odmTestCredentials(),
-			TLS: &odmTLSModel{
-				SkipVerify: types.BoolValue(false),
-				CACertPEM:  types.StringNull(),
-			},
+			TLS:         odmTLSObject(types.BoolValue(false), types.StringNull()),
 		},
-		Filter: &odmFilterModel{
-			Prefix:       types.StringNull(),
-			SourcePrefix: types.StringValue("photos/"),
-		},
-		Policy: &odmPolicyModel{
+		Filter: odmFilterObject(types.StringNull(), types.StringValue("photos/")),
+		Policy: odmPolicyObject(odmPolicyModel{
 			Head:                     types.StringValue("proxy"),
 			RangeGet:                 types.StringValue("serve_and_backfill"),
 			SourceError:              types.StringValue("propagate"),
@@ -204,13 +314,11 @@ func odmStateFromPlan(plan *bucketOnDemandMigrationResourceModel, enabled bool) 
 			MultipartPartSizeBytes:   types.Int64Value(67108864),
 			MaxConcurrentPulls:       types.Int64Value(8),
 			PullQueueCapacity:        types.Int64Value(1024),
-			SourceTimeout: &odmSourceTimeoutModel{
-				ConnectMS:   types.Int64Value(5000),
-				FirstByteMS: types.Int64Value(15000),
-				IdleMS:      types.Int64Value(30000),
-			},
+			SourceTimeout: odmSourceTimeoutObject(
+				types.Int64Value(5000), types.Int64Value(15000), types.Int64Value(30000),
+			),
 			BandwidthLimitBytesPerSec: types.Int64Null(),
-		},
+		}),
 	}
 }
 
@@ -399,8 +507,11 @@ func TestBucketOnDemandMigrationResourceCreate(t *testing.T) {
 	if got := state.Source.Credentials.SecretKey.ValueString(); got != "source-secret" {
 		t.Errorf("secret_key = %q, want the configured value despite the redacted read", got)
 	}
-	if state.Policy == nil || state.Policy.InlineMaxBytes.ValueInt64() != 16777216 {
-		t.Errorf("policy = %+v, want the server defaults", state.Policy)
+	if state.Policy.IsNull() || state.Policy.IsUnknown() {
+		t.Fatalf("policy = %v, want a concrete known object with the server defaults", state.Policy)
+	}
+	if policy := odmDecodeObject[odmPolicyModel](t, state.Policy); policy.InlineMaxBytes.ValueInt64() != 16777216 {
+		t.Errorf("policy = %+v, want the server defaults", policy)
 	}
 	if state.Enabled.ValueBool() != true {
 		t.Error("enabled = false, want true")
@@ -539,6 +650,8 @@ func TestBucketOnDemandMigrationResourceReadAfterImport(t *testing.T) {
 	resp := h.read(&bucketOnDemandMigrationResourceModel{
 		ID:     types.StringNull(),
 		Bucket: types.StringValue("photos"),
+		Filter: types.ObjectNull(odmFilterAttrTypes),
+		Policy: types.ObjectNull(odmPolicyAttrTypes),
 	})
 
 	requireNoDiagnostics(t, resp.Diagnostics)
@@ -977,6 +1090,8 @@ func TestBucketOnDemandMigrationResourceImportState(t *testing.T) {
 
 	resp := &resource.ImportStateResponse{State: resourceState(t, resourceSchemaOf(t, r), &bucketOnDemandMigrationResourceModel{
 		Bucket: types.StringNull(),
+		Filter: types.ObjectNull(odmFilterAttrTypes),
+		Policy: types.ObjectNull(odmPolicyAttrTypes),
 	})}
 	importer.ImportState(context.Background(), resource.ImportStateRequest{ID: "photos"}, resp)
 	requireNoDiagnostics(t, resp.Diagnostics)

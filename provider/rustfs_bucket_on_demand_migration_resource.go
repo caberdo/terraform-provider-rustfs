@@ -15,6 +15,7 @@ import (
 	"github.com/caberdo/terraform-provider-rustfs/pkg/rustfs"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -26,6 +27,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 )
 
@@ -69,8 +71,8 @@ type bucketOnDemandMigrationResourceModel struct {
 	Enabled   types.Bool      `tfsdk:"enabled"`
 	Version   types.Int64     `tfsdk:"version"`
 	Source    *odmSourceModel `tfsdk:"source"`
-	Filter    *odmFilterModel `tfsdk:"filter"`
-	Policy    *odmPolicyModel `tfsdk:"policy"`
+	Filter    types.Object    `tfsdk:"filter"`
+	Policy    types.Object    `tfsdk:"policy"`
 	UpdatedAt types.String    `tfsdk:"updated_at"`
 }
 
@@ -81,7 +83,7 @@ type odmSourceModel struct {
 	Bucket      types.String         `tfsdk:"bucket"`
 	PathStyle   types.String         `tfsdk:"path_style"`
 	Credentials *odmCredentialsModel `tfsdk:"credentials"`
-	TLS         *odmTLSModel         `tfsdk:"tls"`
+	TLS         types.Object         `tfsdk:"tls"`
 	Azure       *odmAzureModel       `tfsdk:"azure"`
 	GCS         *odmGCSModel         `tfsdk:"gcs"`
 }
@@ -113,27 +115,76 @@ type odmFilterModel struct {
 }
 
 type odmPolicyModel struct {
-	Head                      types.String           `tfsdk:"head"`
-	RangeGet                  types.String           `tfsdk:"range_get"`
-	SourceError               types.String           `tfsdk:"source_error"`
-	ListThrough               types.Bool             `tfsdk:"list_through"`
-	RespectLocalDeleteMarker  types.Bool             `tfsdk:"respect_local_delete_marker"`
-	PreserveETag              types.Bool             `tfsdk:"preserve_etag"`
-	CopyTags                  types.Bool             `tfsdk:"copy_tags"`
-	EmitEvents                types.Bool             `tfsdk:"emit_events"`
-	NegativeCacheTTLSecs      types.Int64            `tfsdk:"negative_cache_ttl_secs"`
-	InlineMaxBytes            types.Int64            `tfsdk:"inline_max_bytes"`
-	MultipartPartSizeBytes    types.Int64            `tfsdk:"multipart_part_size_bytes"`
-	MaxConcurrentPulls        types.Int64            `tfsdk:"max_concurrent_pulls"`
-	PullQueueCapacity         types.Int64            `tfsdk:"pull_queue_capacity"`
-	SourceTimeout             *odmSourceTimeoutModel `tfsdk:"source_timeout"`
-	BandwidthLimitBytesPerSec types.Int64            `tfsdk:"bandwidth_limit_bytes_per_sec"`
+	Head                      types.String `tfsdk:"head"`
+	RangeGet                  types.String `tfsdk:"range_get"`
+	SourceError               types.String `tfsdk:"source_error"`
+	ListThrough               types.Bool   `tfsdk:"list_through"`
+	RespectLocalDeleteMarker  types.Bool   `tfsdk:"respect_local_delete_marker"`
+	PreserveETag              types.Bool   `tfsdk:"preserve_etag"`
+	CopyTags                  types.Bool   `tfsdk:"copy_tags"`
+	EmitEvents                types.Bool   `tfsdk:"emit_events"`
+	NegativeCacheTTLSecs      types.Int64  `tfsdk:"negative_cache_ttl_secs"`
+	InlineMaxBytes            types.Int64  `tfsdk:"inline_max_bytes"`
+	MultipartPartSizeBytes    types.Int64  `tfsdk:"multipart_part_size_bytes"`
+	MaxConcurrentPulls        types.Int64  `tfsdk:"max_concurrent_pulls"`
+	PullQueueCapacity         types.Int64  `tfsdk:"pull_queue_capacity"`
+	SourceTimeout             types.Object `tfsdk:"source_timeout"`
+	BandwidthLimitBytesPerSec types.Int64  `tfsdk:"bandwidth_limit_bytes_per_sec"`
 }
 
 type odmSourceTimeoutModel struct {
 	ConnectMS   types.Int64 `tfsdk:"connect_ms"`
 	FirstByteMS types.Int64 `tfsdk:"first_byte_ms"`
 	IdleMS      types.Int64 `tfsdk:"idle_ms"`
+}
+
+var odmTLSAttrTypes = map[string]attr.Type{
+	"skip_verify": types.BoolType,
+	"ca_cert_pem": types.StringType,
+}
+
+var odmFilterAttrTypes = map[string]attr.Type{
+	"prefix":        types.StringType,
+	"source_prefix": types.StringType,
+}
+
+var odmSourceTimeoutAttrTypes = map[string]attr.Type{
+	"connect_ms":    types.Int64Type,
+	"first_byte_ms": types.Int64Type,
+	"idle_ms":       types.Int64Type,
+}
+
+var odmPolicyAttrTypes = map[string]attr.Type{
+	"head":                          types.StringType,
+	"range_get":                     types.StringType,
+	"source_error":                  types.StringType,
+	"list_through":                  types.BoolType,
+	"respect_local_delete_marker":   types.BoolType,
+	"preserve_etag":                 types.BoolType,
+	"copy_tags":                     types.BoolType,
+	"emit_events":                   types.BoolType,
+	"negative_cache_ttl_secs":       types.Int64Type,
+	"inline_max_bytes":              types.Int64Type,
+	"multipart_part_size_bytes":     types.Int64Type,
+	"max_concurrent_pulls":          types.Int64Type,
+	"pull_queue_capacity":           types.Int64Type,
+	"source_timeout":                types.ObjectType{AttrTypes: odmSourceTimeoutAttrTypes},
+	"bandwidth_limit_bytes_per_sec": types.Int64Type,
+}
+
+// odmObjectView decodes a known object into its view struct. A null or unknown
+// object is treated as omitted (nil) with no diagnostic.
+func odmObjectView[T any](ctx context.Context, object types.Object, diags *diag.Diagnostics) *T {
+	if object.IsNull() || object.IsUnknown() {
+		return nil
+	}
+	var view T
+	objectDiags := object.As(ctx, &view, basetypes.ObjectAsOptions{})
+	diags.Append(objectDiags...)
+	if objectDiags.HasError() {
+		return nil
+	}
+	return &view
 }
 
 func (r *bucketOnDemandMigrationResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -709,7 +760,10 @@ func (r *bucketOnDemandMigrationResource) Read(ctx context.Context, req resource
 		return
 	}
 
-	applyODMConfig(&state, result.Config, result.UpdatedAt)
+	resp.Diagnostics.Append(applyODMConfig(ctx, &state, result.Config, result.UpdatedAt)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -731,7 +785,11 @@ func (r *bucketOnDemandMigrationResource) Update(ctx context.Context, req resour
 // the persisted configuration back so state carries the server's stored values.
 func (r *bucketOnDemandMigrationResource) upsert(ctx context.Context, plan *bucketOnDemandMigrationResourceModel, action string, diags *diag.Diagnostics) {
 	bucket := plan.Bucket.ValueString()
-	config := odmConfigFromModel(plan)
+	config, configDiags := odmConfigFromModel(ctx, plan)
+	diags.Append(configDiags...)
+	if diags.HasError() {
+		return
+	}
 	summary := "Error creating bucket on-demand migration"
 	if action == "update" {
 		summary = "Error updating bucket on-demand migration"
@@ -762,7 +820,7 @@ func (r *bucketOnDemandMigrationResource) upsert(ctx context.Context, plan *buck
 		)
 		return
 	}
-	applyODMConfig(plan, result.Config, result.UpdatedAt)
+	diags.Append(applyODMConfig(ctx, plan, result.Config, result.UpdatedAt)...)
 }
 
 func (r *bucketOnDemandMigrationResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -795,34 +853,93 @@ func (r *bucketOnDemandMigrationResource) ImportState(ctx context.Context, req r
 // odmConfigFromModel maps the plan to the wire configuration, substituting the
 // documented defaults for omitted computed values so an update never silently
 // falls back to a different server default.
-func odmConfigFromModel(model *bucketOnDemandMigrationResourceModel) rustfs.ODMConfig {
+func odmConfigFromModel(ctx context.Context, model *bucketOnDemandMigrationResourceModel) (rustfs.ODMConfig, diag.Diagnostics) {
+	var diags diag.Diagnostics
+
+	filter := odmObjectView[odmFilterModel](ctx, model.Filter, &diags)
+	policy := odmObjectView[odmPolicyModel](ctx, model.Policy, &diags)
+	var timeout *odmSourceTimeoutModel
+	if policy != nil {
+		timeout = odmObjectView[odmSourceTimeoutModel](ctx, policy.SourceTimeout, &diags)
+	}
+	var tls *odmTLSModel
+	if model.Source != nil {
+		tls = odmObjectView[odmTLSModel](ctx, model.Source.TLS, &diags)
+	}
+	if diags.HasError() {
+		return rustfs.ODMConfig{}, diags
+	}
+
+	filterView := odmFilterModel{
+		Prefix:       types.StringNull(),
+		SourcePrefix: types.StringNull(),
+	}
+	if filter != nil {
+		filterView = *filter
+	}
+	policyView := odmPolicyModel{
+		Head:                      types.StringNull(),
+		RangeGet:                  types.StringNull(),
+		SourceError:               types.StringNull(),
+		ListThrough:               types.BoolNull(),
+		RespectLocalDeleteMarker:  types.BoolNull(),
+		PreserveETag:              types.BoolNull(),
+		CopyTags:                  types.BoolNull(),
+		EmitEvents:                types.BoolNull(),
+		NegativeCacheTTLSecs:      types.Int64Null(),
+		InlineMaxBytes:            types.Int64Null(),
+		MultipartPartSizeBytes:    types.Int64Null(),
+		MaxConcurrentPulls:        types.Int64Null(),
+		PullQueueCapacity:         types.Int64Null(),
+		SourceTimeout:             types.ObjectNull(odmSourceTimeoutAttrTypes),
+		BandwidthLimitBytesPerSec: types.Int64Null(),
+	}
+	if policy != nil {
+		policyView = *policy
+	}
+	timeoutView := odmSourceTimeoutModel{
+		ConnectMS:   types.Int64Null(),
+		FirstByteMS: types.Int64Null(),
+		IdleMS:      types.Int64Null(),
+	}
+	if timeout != nil {
+		timeoutView = *timeout
+	}
+	tlsView := odmTLSModel{
+		SkipVerify: types.BoolNull(),
+		CACertPEM:  types.StringNull(),
+	}
+	if tls != nil {
+		tlsView = *tls
+	}
+
 	config := rustfs.ODMConfig{
 		Version: 1,
 		Enabled: boolOr(model.Enabled, true),
 		Filter: rustfs.ODMFilter{
-			Prefix:       stringPointer(model.FilterPrefix()),
-			SourcePrefix: stringPointer(model.FilterSourcePrefix()),
+			Prefix:       stringPointer(filterView.Prefix),
+			SourcePrefix: stringPointer(filterView.SourcePrefix),
 		},
 		Policy: rustfs.ODMPolicy{
-			Head:                     stringOr(model.PolicyHead(), "proxy"),
-			RangeGet:                 stringOr(model.PolicyRangeGet(), "serve_and_backfill"),
-			SourceError:              stringOr(model.PolicySourceError(), "propagate"),
-			ListThrough:              boolOr(model.PolicyListThrough(), false),
-			RespectLocalDeleteMarker: boolOr(model.PolicyRespectLocalDeleteMarker(), true),
-			PreserveETag:             boolOr(model.PolicyPreserveETag(), true),
-			CopyTags:                 boolOr(model.PolicyCopyTags(), false),
-			EmitEvents:               boolOr(model.PolicyEmitEvents(), true),
-			NegativeCacheTTLSecs:     uint64Or(model.PolicyNegativeCacheTTLSecs(), 30),
-			InlineMaxBytes:           uint64Or(model.PolicyInlineMaxBytes(), 16*1024*1024),
-			MultipartPartSizeBytes:   uint64Or(model.PolicyMultipartPartSizeBytes(), 64*1024*1024),
-			MaxConcurrentPulls:       uint32Or(model.PolicyMaxConcurrentPulls(), 8),
-			PullQueueCapacity:        uint32Or(model.PolicyPullQueueCapacity(), 1024),
+			Head:                     stringOr(policyView.Head, "proxy"),
+			RangeGet:                 stringOr(policyView.RangeGet, "serve_and_backfill"),
+			SourceError:              stringOr(policyView.SourceError, "propagate"),
+			ListThrough:              boolOr(policyView.ListThrough, false),
+			RespectLocalDeleteMarker: boolOr(policyView.RespectLocalDeleteMarker, true),
+			PreserveETag:             boolOr(policyView.PreserveETag, true),
+			CopyTags:                 boolOr(policyView.CopyTags, false),
+			EmitEvents:               boolOr(policyView.EmitEvents, true),
+			NegativeCacheTTLSecs:     uint64Or(policyView.NegativeCacheTTLSecs, 30),
+			InlineMaxBytes:           uint64Or(policyView.InlineMaxBytes, 16*1024*1024),
+			MultipartPartSizeBytes:   uint64Or(policyView.MultipartPartSizeBytes, 64*1024*1024),
+			MaxConcurrentPulls:       uint32Or(policyView.MaxConcurrentPulls, 8),
+			PullQueueCapacity:        uint32Or(policyView.PullQueueCapacity, 1024),
 			SourceTimeout: rustfs.ODMSourceTimeout{
-				ConnectMS:   uint64Or(model.PolicyConnectMS(), 5000),
-				FirstByteMS: uint64Or(model.PolicyFirstByteMS(), 15000),
-				IdleMS:      uint64Or(model.PolicyIdleMS(), 30000),
+				ConnectMS:   uint64Or(timeoutView.ConnectMS, 5000),
+				FirstByteMS: uint64Or(timeoutView.FirstByteMS, 15000),
+				IdleMS:      uint64Or(timeoutView.IdleMS, 30000),
 			},
-			BandwidthLimitBytesPerSec: uint64PointerOrNil(model.PolicyBandwidthLimit()),
+			BandwidthLimitBytesPerSec: uint64PointerOrNil(policyView.BandwidthLimitBytesPerSec),
 		},
 	}
 
@@ -835,8 +952,8 @@ func odmConfigFromModel(model *bucketOnDemandMigrationResourceModel) rustfs.ODMC
 			Bucket:    stringOr(source.Bucket, ""),
 			PathStyle: stringOr(source.PathStyle, "auto"),
 			TLS: rustfs.ODMTLS{
-				SkipVerify: boolOr(source.TLSSkipVerify(), false),
-				CACertPEM:  stringPointer(source.TLSCACertPEM()),
+				SkipVerify: boolOr(tlsView.SkipVerify, false),
+				CACertPEM:  stringPointer(tlsView.CACertPEM),
 			},
 		}
 		if source.Credentials != nil {
@@ -860,13 +977,15 @@ func odmConfigFromModel(model *bucketOnDemandMigrationResourceModel) rustfs.ODMC
 		}
 	}
 
-	return config
+	return config, diags
 }
 
 // applyODMConfig writes the server's (redacted) configuration back to the
 // model, preserving every configured secret the server replaced with REDACTED.
 // prior is the plan on create/update and the state on read.
-func applyODMConfig(model *bucketOnDemandMigrationResourceModel, config rustfs.ODMConfig, updatedAt string) {
+func applyODMConfig(ctx context.Context, model *bucketOnDemandMigrationResourceModel, config rustfs.ODMConfig, updatedAt string) diag.Diagnostics {
+	var diags diag.Diagnostics
+
 	model.Enabled = types.BoolValue(config.Enabled)
 	model.Version = types.Int64Value(int64(config.Version))
 	model.ID = types.StringValue(model.Bucket.ValueString())
@@ -881,16 +1000,19 @@ func applyODMConfig(model *bucketOnDemandMigrationResourceModel, config rustfs.O
 		priorGCS = priorSource.GCS
 	}
 
+	tlsObject, tlsDiags := types.ObjectValueFrom(ctx, odmTLSAttrTypes, odmTLSModel{
+		SkipVerify: types.BoolValue(config.Source.TLS.SkipVerify),
+		CACertPEM:  stringValueOrNull(config.Source.TLS.CACertPEM),
+	})
+	diags.Append(tlsDiags...)
+
 	source := &odmSourceModel{
 		Provider:  types.StringValue(config.Source.Provider),
 		Endpoint:  stringValueOrNull(config.Source.Endpoint),
 		Region:    types.StringValue(config.Source.Region),
 		Bucket:    types.StringValue(config.Source.Bucket),
 		PathStyle: types.StringValue(config.Source.PathStyle),
-		TLS: &odmTLSModel{
-			SkipVerify: types.BoolValue(config.Source.TLS.SkipVerify),
-			CACertPEM:  stringValueOrNull(config.Source.TLS.CACertPEM),
-		},
+		TLS:       tlsObject,
 	}
 	if config.Source.Credentials != nil {
 		source.Credentials = &odmCredentialsModel{
@@ -913,40 +1035,52 @@ func applyODMConfig(model *bucketOnDemandMigrationResourceModel, config rustfs.O
 	}
 	model.Source = source
 
-	if model.Filter != nil || config.Filter.Prefix != nil || config.Filter.SourcePrefix != nil {
-		model.Filter = &odmFilterModel{
+	priorFilterKnown := !model.Filter.IsNull() && !model.Filter.IsUnknown()
+	if config.Filter.Prefix != nil || config.Filter.SourcePrefix != nil || priorFilterKnown {
+		filterObject, filterDiags := types.ObjectValueFrom(ctx, odmFilterAttrTypes, odmFilterModel{
 			Prefix:       stringValueOrNull(config.Filter.Prefix),
 			SourcePrefix: stringValueOrNull(config.Filter.SourcePrefix),
-		}
+		})
+		diags.Append(filterDiags...)
+		model.Filter = filterObject
+	} else {
+		model.Filter = types.ObjectNull(odmFilterAttrTypes)
 	}
 
-	model.Policy = &odmPolicyModel{
-		Head:                     types.StringValue(config.Policy.Head),
-		RangeGet:                 types.StringValue(config.Policy.RangeGet),
-		SourceError:              types.StringValue(config.Policy.SourceError),
-		ListThrough:              types.BoolValue(config.Policy.ListThrough),
-		RespectLocalDeleteMarker: types.BoolValue(config.Policy.RespectLocalDeleteMarker),
-		PreserveETag:             types.BoolValue(config.Policy.PreserveETag),
-		CopyTags:                 types.BoolValue(config.Policy.CopyTags),
-		EmitEvents:               types.BoolValue(config.Policy.EmitEvents),
-		NegativeCacheTTLSecs:     types.Int64Value(int64(config.Policy.NegativeCacheTTLSecs)),
-		InlineMaxBytes:           types.Int64Value(int64(config.Policy.InlineMaxBytes)),
-		MultipartPartSizeBytes:   types.Int64Value(int64(config.Policy.MultipartPartSizeBytes)),
-		MaxConcurrentPulls:       types.Int64Value(int64(config.Policy.MaxConcurrentPulls)),
-		PullQueueCapacity:        types.Int64Value(int64(config.Policy.PullQueueCapacity)),
-		SourceTimeout: &odmSourceTimeoutModel{
-			ConnectMS:   types.Int64Value(int64(config.Policy.SourceTimeout.ConnectMS)),
-			FirstByteMS: types.Int64Value(int64(config.Policy.SourceTimeout.FirstByteMS)),
-			IdleMS:      types.Int64Value(int64(config.Policy.SourceTimeout.IdleMS)),
-		},
+	timeoutObject, timeoutDiags := types.ObjectValueFrom(ctx, odmSourceTimeoutAttrTypes, odmSourceTimeoutModel{
+		ConnectMS:   types.Int64Value(int64(config.Policy.SourceTimeout.ConnectMS)),
+		FirstByteMS: types.Int64Value(int64(config.Policy.SourceTimeout.FirstByteMS)),
+		IdleMS:      types.Int64Value(int64(config.Policy.SourceTimeout.IdleMS)),
+	})
+	diags.Append(timeoutDiags...)
+
+	policyObject, policyDiags := types.ObjectValueFrom(ctx, odmPolicyAttrTypes, odmPolicyModel{
+		Head:                      types.StringValue(config.Policy.Head),
+		RangeGet:                  types.StringValue(config.Policy.RangeGet),
+		SourceError:               types.StringValue(config.Policy.SourceError),
+		ListThrough:               types.BoolValue(config.Policy.ListThrough),
+		RespectLocalDeleteMarker:  types.BoolValue(config.Policy.RespectLocalDeleteMarker),
+		PreserveETag:              types.BoolValue(config.Policy.PreserveETag),
+		CopyTags:                  types.BoolValue(config.Policy.CopyTags),
+		EmitEvents:                types.BoolValue(config.Policy.EmitEvents),
+		NegativeCacheTTLSecs:      types.Int64Value(int64(config.Policy.NegativeCacheTTLSecs)),
+		InlineMaxBytes:            types.Int64Value(int64(config.Policy.InlineMaxBytes)),
+		MultipartPartSizeBytes:    types.Int64Value(int64(config.Policy.MultipartPartSizeBytes)),
+		MaxConcurrentPulls:        types.Int64Value(int64(config.Policy.MaxConcurrentPulls)),
+		PullQueueCapacity:         types.Int64Value(int64(config.Policy.PullQueueCapacity)),
+		SourceTimeout:             timeoutObject,
 		BandwidthLimitBytesPerSec: int64ValueOrNull(config.Policy.BandwidthLimitBytesPerSec),
-	}
+	})
+	diags.Append(policyDiags...)
+	model.Policy = policyObject
 
 	if updatedAt == "" {
 		model.UpdatedAt = types.StringNull()
 	} else {
 		model.UpdatedAt = types.StringValue(updatedAt)
 	}
+
+	return diags
 }
 
 func preservedSecret(remote string, prior types.String) types.String {
@@ -1116,153 +1250,6 @@ func priorGCSJSON(model *odmGCSModel) types.String {
 		return types.StringNull()
 	}
 	return model.ServiceAccountJSON
-}
-
-func (m *bucketOnDemandMigrationResourceModel) FilterPrefix() types.String {
-	if m.Filter == nil {
-		return types.StringNull()
-	}
-	return m.Filter.Prefix
-}
-
-func (m *bucketOnDemandMigrationResourceModel) FilterSourcePrefix() types.String {
-	if m.Filter == nil {
-		return types.StringNull()
-	}
-	return m.Filter.SourcePrefix
-}
-
-func (m *bucketOnDemandMigrationResourceModel) PolicyHead() types.String {
-	if m.Policy == nil {
-		return types.StringNull()
-	}
-	return m.Policy.Head
-}
-
-func (m *bucketOnDemandMigrationResourceModel) PolicyRangeGet() types.String {
-	if m.Policy == nil {
-		return types.StringNull()
-	}
-	return m.Policy.RangeGet
-}
-
-func (m *bucketOnDemandMigrationResourceModel) PolicySourceError() types.String {
-	if m.Policy == nil {
-		return types.StringNull()
-	}
-	return m.Policy.SourceError
-}
-
-func (m *bucketOnDemandMigrationResourceModel) PolicyListThrough() types.Bool {
-	if m.Policy == nil {
-		return types.BoolNull()
-	}
-	return m.Policy.ListThrough
-}
-
-func (m *bucketOnDemandMigrationResourceModel) PolicyRespectLocalDeleteMarker() types.Bool {
-	if m.Policy == nil {
-		return types.BoolNull()
-	}
-	return m.Policy.RespectLocalDeleteMarker
-}
-
-func (m *bucketOnDemandMigrationResourceModel) PolicyPreserveETag() types.Bool {
-	if m.Policy == nil {
-		return types.BoolNull()
-	}
-	return m.Policy.PreserveETag
-}
-
-func (m *bucketOnDemandMigrationResourceModel) PolicyCopyTags() types.Bool {
-	if m.Policy == nil {
-		return types.BoolNull()
-	}
-	return m.Policy.CopyTags
-}
-
-func (m *bucketOnDemandMigrationResourceModel) PolicyEmitEvents() types.Bool {
-	if m.Policy == nil {
-		return types.BoolNull()
-	}
-	return m.Policy.EmitEvents
-}
-
-func (m *bucketOnDemandMigrationResourceModel) PolicyNegativeCacheTTLSecs() types.Int64 {
-	if m.Policy == nil {
-		return types.Int64Null()
-	}
-	return m.Policy.NegativeCacheTTLSecs
-}
-
-func (m *bucketOnDemandMigrationResourceModel) PolicyInlineMaxBytes() types.Int64 {
-	if m.Policy == nil {
-		return types.Int64Null()
-	}
-	return m.Policy.InlineMaxBytes
-}
-
-func (m *bucketOnDemandMigrationResourceModel) PolicyMultipartPartSizeBytes() types.Int64 {
-	if m.Policy == nil {
-		return types.Int64Null()
-	}
-	return m.Policy.MultipartPartSizeBytes
-}
-
-func (m *bucketOnDemandMigrationResourceModel) PolicyMaxConcurrentPulls() types.Int64 {
-	if m.Policy == nil {
-		return types.Int64Null()
-	}
-	return m.Policy.MaxConcurrentPulls
-}
-
-func (m *bucketOnDemandMigrationResourceModel) PolicyPullQueueCapacity() types.Int64 {
-	if m.Policy == nil {
-		return types.Int64Null()
-	}
-	return m.Policy.PullQueueCapacity
-}
-
-func (m *bucketOnDemandMigrationResourceModel) PolicyConnectMS() types.Int64 {
-	if m.Policy == nil || m.Policy.SourceTimeout == nil {
-		return types.Int64Null()
-	}
-	return m.Policy.SourceTimeout.ConnectMS
-}
-
-func (m *bucketOnDemandMigrationResourceModel) PolicyFirstByteMS() types.Int64 {
-	if m.Policy == nil || m.Policy.SourceTimeout == nil {
-		return types.Int64Null()
-	}
-	return m.Policy.SourceTimeout.FirstByteMS
-}
-
-func (m *bucketOnDemandMigrationResourceModel) PolicyIdleMS() types.Int64 {
-	if m.Policy == nil || m.Policy.SourceTimeout == nil {
-		return types.Int64Null()
-	}
-	return m.Policy.SourceTimeout.IdleMS
-}
-
-func (m *bucketOnDemandMigrationResourceModel) PolicyBandwidthLimit() types.Int64 {
-	if m.Policy == nil {
-		return types.Int64Null()
-	}
-	return m.Policy.BandwidthLimitBytesPerSec
-}
-
-func (s *odmSourceModel) TLSSkipVerify() types.Bool {
-	if s.TLS == nil {
-		return types.BoolNull()
-	}
-	return s.TLS.SkipVerify
-}
-
-func (s *odmSourceModel) TLSCACertPEM() types.String {
-	if s.TLS == nil {
-		return types.StringNull()
-	}
-	return s.TLS.CACertPEM
 }
 
 func init() {
