@@ -5,10 +5,13 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"testing"
 
+	"github.com/caberdo/terraform-provider-rustfs/pkg/rustfs"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -262,6 +265,133 @@ func odmDecodeObject[T any](t *testing.T, object types.Object) T {
 	return view
 }
 
+func odmDefaultPolicyViewModel() odmPolicyModel {
+	return odmPolicyModel{
+		Head:                     types.StringValue("proxy"),
+		RangeGet:                 types.StringValue("serve_and_backfill"),
+		SourceError:              types.StringValue("propagate"),
+		ListThrough:              types.BoolValue(false),
+		RespectLocalDeleteMarker: types.BoolValue(true),
+		PreserveETag:             types.BoolValue(true),
+		CopyTags:                 types.BoolValue(false),
+		EmitEvents:               types.BoolValue(true),
+		NegativeCacheTTLSecs:     types.Int64Value(30),
+		InlineMaxBytes:           types.Int64Value(16777216),
+		MultipartPartSizeBytes:   types.Int64Value(67108864),
+		MaxConcurrentPulls:       types.Int64Value(8),
+		PullQueueCapacity:        types.Int64Value(1024),
+		SourceTimeout: odmSourceTimeoutObject(
+			types.Int64Value(5000), types.Int64Value(15000), types.Int64Value(30000),
+		),
+		BandwidthLimitBytesPerSec: types.Int64Null(),
+	}
+}
+
+func odmDefaultServerConfig() rustfs.ODMConfig {
+	return rustfs.ODMConfig{
+		Version: 1,
+		Enabled: true,
+		Source: rustfs.ODMSource{
+			Provider:  "minio",
+			Endpoint:  stringPtr("https://legacy.example.com:9000"),
+			Region:    "us-east-1",
+			Bucket:    "legacy-photos",
+			PathStyle: "auto",
+			Credentials: &rustfs.ODMCredentials{
+				AccessKey: "source-access",
+				SecretKey: rustfs.RedactedSecret,
+			},
+			TLS: rustfs.ODMTLS{},
+		},
+		Policy: rustfs.ODMPolicy{
+			Head:                     "proxy",
+			RangeGet:                 "serve_and_backfill",
+			SourceError:              "propagate",
+			RespectLocalDeleteMarker: true,
+			PreserveETag:             true,
+			EmitEvents:               true,
+			NegativeCacheTTLSecs:     30,
+			InlineMaxBytes:           16 * 1024 * 1024,
+			MultipartPartSizeBytes:   64 * 1024 * 1024,
+			MaxConcurrentPulls:       8,
+			PullQueueCapacity:        1024,
+			SourceTimeout: rustfs.ODMSourceTimeout{
+				ConnectMS:   5000,
+				FirstByteMS: 15000,
+				IdleMS:      30000,
+			},
+		},
+	}
+}
+
+func assertODMRequestDefaults(t *testing.T, config rustfs.ODMConfig) {
+	t.Helper()
+	if config.Filter.Prefix != nil || config.Filter.SourcePrefix != nil {
+		t.Errorf("filter = %+v, want nil prefix and source_prefix", config.Filter)
+	}
+	policy := config.Policy
+	if policy.Head != "proxy" || policy.RangeGet != "serve_and_backfill" || policy.SourceError != "propagate" {
+		t.Errorf("policy head/range_get/source_error = %q/%q/%q, want documented defaults",
+			policy.Head, policy.RangeGet, policy.SourceError)
+	}
+	if policy.ListThrough || !policy.RespectLocalDeleteMarker || !policy.PreserveETag || policy.CopyTags || !policy.EmitEvents {
+		t.Errorf("policy bools = %+v, want documented defaults", policy)
+	}
+	if policy.NegativeCacheTTLSecs != 30 || policy.InlineMaxBytes != 16*1024*1024 ||
+		policy.MultipartPartSizeBytes != 64*1024*1024 || policy.MaxConcurrentPulls != 8 ||
+		policy.PullQueueCapacity != 1024 {
+		t.Errorf("policy numeric defaults = %+v", policy)
+	}
+	if want := (rustfs.ODMSourceTimeout{ConnectMS: 5000, FirstByteMS: 15000, IdleMS: 30000}); policy.SourceTimeout != want {
+		t.Errorf("policy.source_timeout = %+v, want %+v", policy.SourceTimeout, want)
+	}
+	if policy.BandwidthLimitBytesPerSec != nil {
+		t.Errorf("policy.bandwidth_limit_bytes_per_sec = %d, want nil", *policy.BandwidthLimitBytesPerSec)
+	}
+	if config.Source.TLS.SkipVerify || config.Source.TLS.CACertPEM != nil {
+		t.Errorf("source.tls = %+v, want skip_verify=false and ca_cert_pem=nil", config.Source.TLS)
+	}
+}
+
+func assertODMFilterModelEqual(t *testing.T, got, want odmFilterModel) {
+	t.Helper()
+	if !got.Prefix.Equal(want.Prefix) || !got.SourcePrefix.Equal(want.SourcePrefix) {
+		t.Errorf("filter = %+v, want %+v", got, want)
+	}
+}
+
+func assertODMTLSModelEqual(t *testing.T, got, want odmTLSModel) {
+	t.Helper()
+	if !got.SkipVerify.Equal(want.SkipVerify) || !got.CACertPEM.Equal(want.CACertPEM) {
+		t.Errorf("tls = %+v, want %+v", got, want)
+	}
+}
+
+func assertODMSourceTimeoutModelEqual(t *testing.T, got, want odmSourceTimeoutModel) {
+	t.Helper()
+	if !got.ConnectMS.Equal(want.ConnectMS) || !got.FirstByteMS.Equal(want.FirstByteMS) || !got.IdleMS.Equal(want.IdleMS) {
+		t.Errorf("source_timeout = %+v, want %+v", got, want)
+	}
+}
+
+func assertODMPolicyModelEqual(t *testing.T, got, want odmPolicyModel) {
+	t.Helper()
+	if !got.Head.Equal(want.Head) || !got.RangeGet.Equal(want.RangeGet) ||
+		!got.SourceError.Equal(want.SourceError) || !got.ListThrough.Equal(want.ListThrough) ||
+		!got.RespectLocalDeleteMarker.Equal(want.RespectLocalDeleteMarker) ||
+		!got.PreserveETag.Equal(want.PreserveETag) || !got.CopyTags.Equal(want.CopyTags) ||
+		!got.EmitEvents.Equal(want.EmitEvents) ||
+		!got.NegativeCacheTTLSecs.Equal(want.NegativeCacheTTLSecs) ||
+		!got.InlineMaxBytes.Equal(want.InlineMaxBytes) ||
+		!got.MultipartPartSizeBytes.Equal(want.MultipartPartSizeBytes) ||
+		!got.MaxConcurrentPulls.Equal(want.MaxConcurrentPulls) ||
+		!got.PullQueueCapacity.Equal(want.PullQueueCapacity) ||
+		!got.SourceTimeout.Equal(want.SourceTimeout) ||
+		!got.BandwidthLimitBytesPerSec.Equal(want.BandwidthLimitBytesPerSec) {
+		t.Errorf("policy = %+v, want %+v", got, want)
+	}
+}
+
 func odmValidPlan() *bucketOnDemandMigrationResourceModel {
 	return &bucketOnDemandMigrationResourceModel{
 		ID:        types.StringUnknown(),
@@ -300,29 +430,19 @@ func odmStateFromPlan(plan *bucketOnDemandMigrationResourceModel, enabled bool) 
 			TLS:         odmTLSObject(types.BoolValue(false), types.StringNull()),
 		},
 		Filter: odmFilterObject(types.StringNull(), types.StringValue("photos/")),
-		Policy: odmPolicyObject(odmPolicyModel{
-			Head:                     types.StringValue("proxy"),
-			RangeGet:                 types.StringValue("serve_and_backfill"),
-			SourceError:              types.StringValue("propagate"),
-			ListThrough:              types.BoolValue(false),
-			RespectLocalDeleteMarker: types.BoolValue(true),
-			PreserveETag:             types.BoolValue(true),
-			CopyTags:                 types.BoolValue(false),
-			EmitEvents:               types.BoolValue(true),
-			NegativeCacheTTLSecs:     types.Int64Value(30),
-			InlineMaxBytes:           types.Int64Value(16777216),
-			MultipartPartSizeBytes:   types.Int64Value(67108864),
-			MaxConcurrentPulls:       types.Int64Value(8),
-			PullQueueCapacity:        types.Int64Value(1024),
-			SourceTimeout: odmSourceTimeoutObject(
-				types.Int64Value(5000), types.Int64Value(15000), types.Int64Value(30000),
-			),
-			BandwidthLimitBytesPerSec: types.Int64Null(),
-		}),
+		Policy: odmPolicyObject(odmDefaultPolicyViewModel()),
 	}
 }
 
 func odmConfigJSON(enabled bool) string {
+	return odmConfigJSONWithFilter(enabled, `{"prefix": null, "source_prefix": "photos/"}`)
+}
+
+func odmConfigJSONNoFilter(enabled bool) string {
+	return odmConfigJSONWithFilter(enabled, `{"prefix": null, "source_prefix": null}`)
+}
+
+func odmConfigJSONWithFilter(enabled bool, filter string) string {
 	return fmt.Sprintf(`{
   "version": 1,
   "enabled": %t,
@@ -335,7 +455,7 @@ func odmConfigJSON(enabled bool) string {
     "credentials": {"access_key": "source-access", "secret_key": "REDACTED", "session_token": null},
     "tls": {"skip_verify": false, "ca_cert_pem": null}
   },
-  "filter": {"prefix": null, "source_prefix": "photos/"},
+  "filter": %s,
   "policy": {
     "head": "proxy", "range_get": "serve_and_backfill", "source_error": "propagate",
     "list_through": false, "respect_local_delete_marker": true, "preserve_etag": true,
@@ -345,7 +465,7 @@ func odmConfigJSON(enabled bool) string {
     "source_timeout": {"connect_ms": 5000, "first_byte_ms": 15000, "idle_ms": 30000},
     "bandwidth_limit_bytes_per_sec": null
   }
-}`, enabled)
+}`, enabled, filter)
 }
 
 func TestBucketOnDemandMigrationResourceValidateConfig(t *testing.T) {
@@ -703,6 +823,448 @@ func TestBucketOnDemandMigrationResourceUpdate(t *testing.T) {
 		t.Error("credentials were lost by disabling the source")
 	}
 	assertStateString(t, resp.State, path.Root("updated_at"), "2026-10-20T11:00:00Z")
+}
+
+func TestODMConfigFromModelDefaultsWhenBlocksOmitted(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("unknown blocks use defaults", func(t *testing.T) {
+		plan := odmValidPlan()
+		plan.Filter = types.ObjectUnknown(odmFilterAttrTypes)
+		plan.Policy = types.ObjectUnknown(odmPolicyAttrTypes)
+		plan.Source.TLS = types.ObjectUnknown(odmTLSAttrTypes)
+
+		config, diags := odmConfigFromModel(ctx, plan)
+		requireNoDiagnostics(t, diags)
+		assertODMRequestDefaults(t, config)
+	})
+
+	t.Run("known policy with unknown source_timeout uses timeout defaults", func(t *testing.T) {
+		timeouts := map[string]types.Object{
+			"unknown": types.ObjectUnknown(odmSourceTimeoutAttrTypes),
+			"null":    types.ObjectNull(odmSourceTimeoutAttrTypes),
+		}
+		for name, timeout := range timeouts {
+			t.Run(name, func(t *testing.T) {
+				plan := odmValidPlan()
+				plan.Policy = odmPolicyObject(odmPolicyModel{
+					Head:                      types.StringValue("local_only"),
+					RangeGet:                  types.StringValue("serve_only"),
+					SourceError:               types.StringValue("not_found"),
+					ListThrough:               types.BoolValue(true),
+					RespectLocalDeleteMarker:  types.BoolValue(false),
+					PreserveETag:              types.BoolValue(false),
+					CopyTags:                  types.BoolValue(true),
+					EmitEvents:                types.BoolValue(false),
+					NegativeCacheTTLSecs:      types.Int64Value(11),
+					InlineMaxBytes:            types.Int64Value(1024),
+					MultipartPartSizeBytes:    types.Int64Value(5 * 1024 * 1024),
+					MaxConcurrentPulls:        types.Int64Value(2),
+					PullQueueCapacity:         types.Int64Value(16),
+					SourceTimeout:             timeout,
+					BandwidthLimitBytesPerSec: types.Int64Value(65536),
+				})
+
+				config, diags := odmConfigFromModel(ctx, plan)
+				requireNoDiagnostics(t, diags)
+				policy := config.Policy
+				if policy.Head != "local_only" || policy.RangeGet != "serve_only" || policy.SourceError != "not_found" {
+					t.Errorf("policy strings = %q/%q/%q, want forwarded values", policy.Head, policy.RangeGet, policy.SourceError)
+				}
+				if !policy.ListThrough || policy.RespectLocalDeleteMarker || policy.PreserveETag || !policy.CopyTags || policy.EmitEvents {
+					t.Errorf("policy bools = %+v, want forwarded values", policy)
+				}
+				if policy.NegativeCacheTTLSecs != 11 || policy.InlineMaxBytes != 1024 ||
+					policy.MultipartPartSizeBytes != 5*1024*1024 || policy.MaxConcurrentPulls != 2 ||
+					policy.PullQueueCapacity != 16 {
+					t.Errorf("policy numeric values = %+v, want forwarded values", policy)
+				}
+				if policy.BandwidthLimitBytesPerSec == nil || *policy.BandwidthLimitBytesPerSec != 65536 {
+					t.Errorf("policy.bandwidth_limit_bytes_per_sec = %v, want 65536", policy.BandwidthLimitBytesPerSec)
+				}
+				if want := (rustfs.ODMSourceTimeout{ConnectMS: 5000, FirstByteMS: 15000, IdleMS: 30000}); policy.SourceTimeout != want {
+					t.Errorf("policy.source_timeout = %+v, want defaults %+v", policy.SourceTimeout, want)
+				}
+			})
+		}
+	})
+
+	t.Run("known values are forwarded", func(t *testing.T) {
+		caCertPEM := "-----BEGIN CERTIFICATE-----\ncert\n-----END CERTIFICATE-----"
+		plan := odmValidPlan()
+		plan.Filter = odmFilterObject(types.StringValue("logs/"), types.StringValue("archive/"))
+		plan.Source.TLS = odmTLSObject(types.BoolValue(true), types.StringValue(caCertPEM))
+		plan.Policy = odmPolicyObject(odmPolicyModel{
+			Head:                      types.StringValue("local_only"),
+			RangeGet:                  types.StringValue("serve_only"),
+			SourceError:               types.StringValue("not_found"),
+			ListThrough:               types.BoolValue(true),
+			RespectLocalDeleteMarker:  types.BoolValue(false),
+			PreserveETag:              types.BoolValue(false),
+			CopyTags:                  types.BoolValue(true),
+			EmitEvents:                types.BoolValue(false),
+			NegativeCacheTTLSecs:      types.Int64Value(7),
+			InlineMaxBytes:            types.Int64Value(2048),
+			MultipartPartSizeBytes:    types.Int64Value(5 * 1024 * 1024),
+			MaxConcurrentPulls:        types.Int64Value(3),
+			PullQueueCapacity:         types.Int64Value(32),
+			SourceTimeout:             odmSourceTimeoutObject(types.Int64Value(1000), types.Int64Value(2000), types.Int64Value(3000)),
+			BandwidthLimitBytesPerSec: types.Int64Value(65536),
+		})
+
+		config, diags := odmConfigFromModel(ctx, plan)
+		requireNoDiagnostics(t, diags)
+		if config.Filter.Prefix == nil || *config.Filter.Prefix != "logs/" {
+			t.Errorf("filter.prefix = %v, want logs/", config.Filter.Prefix)
+		}
+		if config.Filter.SourcePrefix == nil || *config.Filter.SourcePrefix != "archive/" {
+			t.Errorf("filter.source_prefix = %v, want archive/", config.Filter.SourcePrefix)
+		}
+		policy := config.Policy
+		if policy.Head != "local_only" || policy.RangeGet != "serve_only" || policy.SourceError != "not_found" {
+			t.Errorf("policy strings = %q/%q/%q, want forwarded values", policy.Head, policy.RangeGet, policy.SourceError)
+		}
+		if !policy.ListThrough || policy.RespectLocalDeleteMarker || policy.PreserveETag || !policy.CopyTags || policy.EmitEvents {
+			t.Errorf("policy bools = %+v, want forwarded values", policy)
+		}
+		if policy.NegativeCacheTTLSecs != 7 || policy.InlineMaxBytes != 2048 ||
+			policy.MultipartPartSizeBytes != 5*1024*1024 || policy.MaxConcurrentPulls != 3 ||
+			policy.PullQueueCapacity != 32 {
+			t.Errorf("policy numeric values = %+v, want forwarded values", policy)
+		}
+		if want := (rustfs.ODMSourceTimeout{ConnectMS: 1000, FirstByteMS: 2000, IdleMS: 3000}); policy.SourceTimeout != want {
+			t.Errorf("policy.source_timeout = %+v, want %+v", policy.SourceTimeout, want)
+		}
+		if policy.BandwidthLimitBytesPerSec == nil || *policy.BandwidthLimitBytesPerSec != 65536 {
+			t.Errorf("policy.bandwidth_limit_bytes_per_sec = %v, want 65536", policy.BandwidthLimitBytesPerSec)
+		}
+		if !config.Source.TLS.SkipVerify {
+			t.Error("source.tls.skip_verify = false, want true")
+		}
+		if config.Source.TLS.CACertPEM == nil || *config.Source.TLS.CACertPEM != caCertPEM {
+			t.Errorf("source.tls.ca_cert_pem = %v, want %q", config.Source.TLS.CACertPEM, caCertPEM)
+		}
+	})
+
+	t.Run("malformed known object returns diagnostics", func(t *testing.T) {
+		plan := odmValidPlan()
+		plan.Filter = types.ObjectValueMust(
+			map[string]attr.Type{"prefix": types.Int64Type},
+			map[string]attr.Value{"prefix": types.Int64Value(1)},
+		)
+
+		_, diags := odmConfigFromModel(ctx, plan)
+		if !diags.HasError() {
+			t.Fatal("expected decode diagnostics for a malformed filter object")
+		}
+	})
+}
+
+func TestApplyODMConfigMaterializesStateObjects(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("unknown policy/tls and omitted filter with no server filter", func(t *testing.T) {
+		model := &bucketOnDemandMigrationResourceModel{
+			Bucket: types.StringValue("photos"),
+			Filter: types.ObjectUnknown(odmFilterAttrTypes),
+			Policy: types.ObjectUnknown(odmPolicyAttrTypes),
+			Source: &odmSourceModel{TLS: types.ObjectUnknown(odmTLSAttrTypes)},
+		}
+
+		diags := applyODMConfig(ctx, model, odmDefaultServerConfig(), "2026-10-20T10:00:00Z")
+		requireNoDiagnostics(t, diags)
+		if !model.Filter.IsNull() {
+			t.Errorf("filter = %v, want null when omitted and the server reports none", model.Filter)
+		}
+		if model.Policy.IsNull() || model.Policy.IsUnknown() {
+			t.Fatalf("policy = %v, want a concrete known object", model.Policy)
+		}
+		policy := odmDecodeObject[odmPolicyModel](t, model.Policy)
+		assertODMPolicyModelEqual(t, policy, odmDefaultPolicyViewModel())
+		if policy.SourceTimeout.IsNull() || policy.SourceTimeout.IsUnknown() {
+			t.Fatalf("policy.source_timeout = %v, want a concrete known object", policy.SourceTimeout)
+		}
+		assertODMSourceTimeoutModelEqual(t, odmDecodeObject[odmSourceTimeoutModel](t, policy.SourceTimeout),
+			odmSourceTimeoutModel{
+				ConnectMS:   types.Int64Value(5000),
+				FirstByteMS: types.Int64Value(15000),
+				IdleMS:      types.Int64Value(30000),
+			})
+		if model.Source == nil || model.Source.TLS.IsNull() || model.Source.TLS.IsUnknown() {
+			t.Fatalf("source.tls = %v, want a concrete known object", model.Source)
+		}
+		assertODMTLSModelEqual(t, odmDecodeObject[odmTLSModel](t, model.Source.TLS),
+			odmTLSModel{SkipVerify: types.BoolValue(false), CACertPEM: types.StringNull()})
+	})
+
+	t.Run("configured known filter with no server filter keeps the block shape", func(t *testing.T) {
+		model := &bucketOnDemandMigrationResourceModel{
+			Bucket: types.StringValue("photos"),
+			Filter: odmFilterObject(types.StringNull(), types.StringValue("photos/")),
+			Policy: types.ObjectUnknown(odmPolicyAttrTypes),
+			Source: &odmSourceModel{TLS: types.ObjectUnknown(odmTLSAttrTypes)},
+		}
+
+		diags := applyODMConfig(ctx, model, odmDefaultServerConfig(), "")
+		requireNoDiagnostics(t, diags)
+		if model.Filter.IsNull() || model.Filter.IsUnknown() {
+			t.Fatalf("filter = %v, want a known object preserving the configured block shape", model.Filter)
+		}
+		assertODMFilterModelEqual(t, odmDecodeObject[odmFilterModel](t, model.Filter),
+			odmFilterModel{Prefix: types.StringNull(), SourcePrefix: types.StringNull()})
+	})
+
+	t.Run("server filter values replace unknown filter", func(t *testing.T) {
+		config := odmDefaultServerConfig()
+		config.Filter.Prefix = stringPtr("logs/")
+		config.Filter.SourcePrefix = stringPtr("archive/")
+		model := &bucketOnDemandMigrationResourceModel{
+			Bucket: types.StringValue("photos"),
+			Filter: types.ObjectUnknown(odmFilterAttrTypes),
+			Policy: types.ObjectUnknown(odmPolicyAttrTypes),
+			Source: &odmSourceModel{TLS: types.ObjectUnknown(odmTLSAttrTypes)},
+		}
+
+		diags := applyODMConfig(ctx, model, config, "")
+		requireNoDiagnostics(t, diags)
+		if model.Filter.IsNull() || model.Filter.IsUnknown() {
+			t.Fatalf("filter = %v, want the server's concrete filter", model.Filter)
+		}
+		assertODMFilterModelEqual(t, odmDecodeObject[odmFilterModel](t, model.Filter),
+			odmFilterModel{Prefix: types.StringValue("logs/"), SourcePrefix: types.StringValue("archive/")})
+	})
+
+	t.Run("known policy and timeout stay known", func(t *testing.T) {
+		priorPolicy := odmDefaultPolicyViewModel()
+		priorPolicy.Head = types.StringValue("local_only")
+		priorPolicy.InlineMaxBytes = types.Int64Value(4096)
+		priorPolicy.SourceTimeout = odmSourceTimeoutObject(
+			types.Int64Value(4000), types.Int64Value(8000), types.Int64Value(16000),
+		)
+		model := &bucketOnDemandMigrationResourceModel{
+			Bucket: types.StringValue("photos"),
+			Filter: types.ObjectUnknown(odmFilterAttrTypes),
+			Policy: odmPolicyObject(priorPolicy),
+			Source: &odmSourceModel{TLS: types.ObjectUnknown(odmTLSAttrTypes)},
+		}
+		config := odmDefaultServerConfig()
+		config.Policy = rustfs.ODMPolicy{
+			Head:                     "local_only",
+			RangeGet:                 "serve_only",
+			SourceError:              "not_found",
+			ListThrough:              true,
+			RespectLocalDeleteMarker: false,
+			PreserveETag:             false,
+			CopyTags:                 true,
+			EmitEvents:               false,
+			NegativeCacheTTLSecs:     60,
+			InlineMaxBytes:           2048,
+			MultipartPartSizeBytes:   10 * 1024 * 1024,
+			MaxConcurrentPulls:       4,
+			PullQueueCapacity:        64,
+			SourceTimeout:            rustfs.ODMSourceTimeout{ConnectMS: 1000, FirstByteMS: 2000, IdleMS: 3000},
+			BandwidthLimitBytesPerSec: func() *uint64 {
+				v := uint64(131072)
+				return &v
+			}(),
+		}
+
+		diags := applyODMConfig(ctx, model, config, "")
+		requireNoDiagnostics(t, diags)
+		if model.Policy.IsNull() || model.Policy.IsUnknown() {
+			t.Fatalf("policy = %v, want a concrete known object", model.Policy)
+		}
+		policy := odmDecodeObject[odmPolicyModel](t, model.Policy)
+		assertODMPolicyModelEqual(t, policy, odmPolicyModel{
+			Head:                     types.StringValue("local_only"),
+			RangeGet:                 types.StringValue("serve_only"),
+			SourceError:              types.StringValue("not_found"),
+			ListThrough:              types.BoolValue(true),
+			RespectLocalDeleteMarker: types.BoolValue(false),
+			PreserveETag:             types.BoolValue(false),
+			CopyTags:                 types.BoolValue(true),
+			EmitEvents:               types.BoolValue(false),
+			NegativeCacheTTLSecs:     types.Int64Value(60),
+			InlineMaxBytes:           types.Int64Value(2048),
+			MultipartPartSizeBytes:   types.Int64Value(10 * 1024 * 1024),
+			MaxConcurrentPulls:       types.Int64Value(4),
+			PullQueueCapacity:        types.Int64Value(64),
+			SourceTimeout: odmSourceTimeoutObject(
+				types.Int64Value(1000), types.Int64Value(2000), types.Int64Value(3000),
+			),
+			BandwidthLimitBytesPerSec: types.Int64Value(131072),
+		})
+		if policy.SourceTimeout.IsNull() || policy.SourceTimeout.IsUnknown() {
+			t.Fatalf("policy.source_timeout = %v, want a concrete known object", policy.SourceTimeout)
+		}
+	})
+}
+
+func odmRecordPutBody(t *testing.T, r *http.Request, puts *[]rustfs.ODMConfig) {
+	t.Helper()
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		t.Errorf("read PUT body: %v", err)
+	}
+	var config rustfs.ODMConfig
+	if err := json.Unmarshal(body, &config); err != nil {
+		t.Errorf("decode PUT body: %v; body=%s", err, body)
+	}
+	*puts = append(*puts, config)
+}
+
+func odmOmittedBlocksClient(t *testing.T, enabled bool, puts *[]rustfs.ODMConfig) *AllClient {
+	t.Helper()
+	configJSON := odmConfigJSONNoFilter(enabled)
+	return httptestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPut && r.URL.Query().Get("dry-run") == "true":
+			odmRecordPutBody(t, r, puts)
+			_, _ = fmt.Fprint(w, `{"bucket":"photos","dry_run":true,"config":`+configJSON+
+				`,"updated_at":null,"probe":{"reachable":true,"listable":true,"sample_key":null}}`)
+		case r.Method == http.MethodPut:
+			odmRecordPutBody(t, r, puts)
+			_, _ = fmt.Fprint(w, `{"bucket":"photos","dry_run":false,"config":`+configJSON+
+				`,"updated_at":"2026-10-20T10:00:00Z","probe":{"reachable":true,"listable":true,"sample_key":null}}`)
+		case r.Method == http.MethodGet:
+			_, _ = fmt.Fprint(w, `{"bucket":"photos","config":`+configJSON+`,"updated_at":"2026-10-20T10:00:00Z"}`)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+}
+
+func TestBucketOnDemandMigrationResourceCreateOmittedBlocksUsesDefaults(t *testing.T) {
+	var puts []rustfs.ODMConfig
+	h := newCRUDHarness(t, NewBucketOnDemandMigrationResource(), odmOmittedBlocksClient(t, true, &puts))
+
+	plan := odmValidPlan()
+	plan.Filter = types.ObjectUnknown(odmFilterAttrTypes)
+	plan.Policy = types.ObjectUnknown(odmPolicyAttrTypes)
+	plan.Source.TLS = types.ObjectUnknown(odmTLSAttrTypes)
+
+	resp := h.create(plan)
+	requireNoDiagnostics(t, resp.Diagnostics)
+	if len(puts) != 2 {
+		t.Fatalf("PUTs = %d, want a dry-run followed by the save", len(puts))
+	}
+	for i, config := range puts {
+		assertODMRequestDefaults(t, config)
+		if i == 1 && !config.Enabled {
+			t.Error("save request enabled = false, want true")
+		}
+	}
+
+	var state bucketOnDemandMigrationResourceModel
+	requireNoDiagnostics(t, resp.State.Get(context.Background(), &state))
+	if !state.Filter.IsNull() {
+		t.Errorf("state filter = %v, want null when omitted and the server reports none", state.Filter)
+	}
+	if state.Policy.IsNull() || state.Policy.IsUnknown() {
+		t.Fatalf("state policy = %v, want a concrete known object", state.Policy)
+	}
+	assertODMPolicyModelEqual(t, odmDecodeObject[odmPolicyModel](t, state.Policy), odmDefaultPolicyViewModel())
+	if state.Source == nil {
+		t.Fatal("state source is nil")
+	}
+	if state.Source.TLS.IsNull() || state.Source.TLS.IsUnknown() {
+		t.Fatalf("state source.tls = %v, want a concrete known object", state.Source.TLS)
+	}
+	assertODMTLSModelEqual(t, odmDecodeObject[odmTLSModel](t, state.Source.TLS),
+		odmTLSModel{SkipVerify: types.BoolValue(false), CACertPEM: types.StringNull()})
+	if state.Source.Credentials == nil {
+		t.Fatal("state source credentials were dropped")
+	}
+	if got := state.Source.Credentials.SecretKey.ValueString(); got != "source-secret" {
+		t.Errorf("state secret_key = %q, want the configured value despite the redacted read", got)
+	}
+}
+
+func TestBucketOnDemandMigrationResourceUpdateOmittedBlocksUsesDefaults(t *testing.T) {
+	var puts []rustfs.ODMConfig
+	h := newCRUDHarness(t, NewBucketOnDemandMigrationResource(), odmOmittedBlocksClient(t, false, &puts))
+
+	previous := odmStateFromPlan(odmValidPlan(), true)
+	plan := odmStateFromPlan(odmValidPlan(), false)
+	plan.Enabled = types.BoolValue(false)
+	plan.Filter = types.ObjectUnknown(odmFilterAttrTypes)
+	plan.Policy = types.ObjectUnknown(odmPolicyAttrTypes)
+	plan.Source.TLS = types.ObjectUnknown(odmTLSAttrTypes)
+
+	resp := h.update(plan, previous)
+	requireNoDiagnostics(t, resp.Diagnostics)
+	if len(puts) != 2 {
+		t.Fatalf("PUTs = %d, want a dry-run followed by the save", len(puts))
+	}
+	for _, config := range puts {
+		assertODMRequestDefaults(t, config)
+		if config.Enabled {
+			t.Error("request enabled = true, want false")
+		}
+	}
+
+	var state bucketOnDemandMigrationResourceModel
+	requireNoDiagnostics(t, resp.State.Get(context.Background(), &state))
+	if !state.Filter.IsNull() {
+		t.Errorf("state filter = %v, want null when the server reports none", state.Filter)
+	}
+	if state.Policy.IsNull() || state.Policy.IsUnknown() {
+		t.Fatalf("state policy = %v, want a concrete known object", state.Policy)
+	}
+	assertODMPolicyModelEqual(t, odmDecodeObject[odmPolicyModel](t, state.Policy), odmDefaultPolicyViewModel())
+	if state.Source == nil {
+		t.Fatal("state source is nil")
+	}
+	if state.Source.TLS.IsNull() || state.Source.TLS.IsUnknown() {
+		t.Fatalf("state source.tls = %v, want a concrete known object", state.Source.TLS)
+	}
+	assertODMTLSModelEqual(t, odmDecodeObject[odmTLSModel](t, state.Source.TLS),
+		odmTLSModel{SkipVerify: types.BoolValue(false), CACertPEM: types.StringNull()})
+	if state.Source.Credentials == nil {
+		t.Fatal("state source credentials were dropped")
+	}
+	if got := state.Source.Credentials.SecretKey.ValueString(); got != "source-secret" {
+		t.Errorf("state secret_key = %q, want the configured value despite the redacted read", got)
+	}
+}
+
+func TestBucketOnDemandMigrationResourceReadMaterializesConcreteState(t *testing.T) {
+	client := cannedClient(t, http.StatusOK,
+		`{"bucket":"photos","config":`+odmConfigJSONNoFilter(true)+`,"updated_at":"2026-10-20T10:00:00Z"}`)
+	h := newCRUDHarness(t, NewBucketOnDemandMigrationResource(), client)
+
+	state := odmStateFromPlan(odmValidPlan(), true)
+	state.Filter = types.ObjectUnknown(odmFilterAttrTypes)
+	state.Policy = types.ObjectUnknown(odmPolicyAttrTypes)
+	state.Source.TLS = types.ObjectUnknown(odmTLSAttrTypes)
+
+	resp := h.read(state)
+	requireNoDiagnostics(t, resp.Diagnostics)
+	assertStatePresent(t, resp.State)
+
+	var got bucketOnDemandMigrationResourceModel
+	requireNoDiagnostics(t, resp.State.Get(context.Background(), &got))
+	if got.Filter.IsUnknown() || !got.Filter.IsNull() {
+		t.Errorf("state filter = %v, want null and never unknown", got.Filter)
+	}
+	if got.Policy.IsNull() || got.Policy.IsUnknown() {
+		t.Fatalf("state policy = %v, want a concrete known object", got.Policy)
+	}
+	policy := odmDecodeObject[odmPolicyModel](t, got.Policy)
+	assertODMPolicyModelEqual(t, policy, odmDefaultPolicyViewModel())
+	if policy.SourceTimeout.IsNull() || policy.SourceTimeout.IsUnknown() {
+		t.Fatalf("state policy.source_timeout = %v, want a concrete known object", policy.SourceTimeout)
+	}
+	if got.Source == nil {
+		t.Fatal("state source is nil")
+	}
+	if got.Source.TLS.IsUnknown() || got.Source.TLS.IsNull() {
+		t.Fatalf("state source.tls = %v, want a concrete known object", got.Source.TLS)
+	}
+	assertODMTLSModelEqual(t, odmDecodeObject[odmTLSModel](t, got.Source.TLS),
+		odmTLSModel{SkipVerify: types.BoolValue(false), CACertPEM: types.StringNull()})
 }
 
 func TestBucketOnDemandMigrationResourceDelete(t *testing.T) {
