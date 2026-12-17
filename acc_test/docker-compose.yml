@@ -12,7 +12,11 @@ services:
       - bash
       - -c
       - |
-        TERRAFORM_VERSION=1.11.4
+        # The provider targets Terraform 1.0+ (plugin protocol 6.0); the
+        # acceptance suite certifies the current stable Terraform CLI. Keep
+        # this pin on the latest stable release so runs do not warn that the
+        # pinned CLI is out of date.
+        TERRAFORM_VERSION=1.17.3
         # Match the container architecture: Apple Silicon runners/contributors
         # run linux/arm64, where a linux_amd64 Terraform cannot execute.
         TERRAFORM_ARCH=$$(dpkg --print-architecture)
