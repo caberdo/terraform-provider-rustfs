@@ -1,5 +1,10 @@
 ## Unreleased
 
+## [0.11.2] - 2026-12-17
+
+BUG FIXES:
+- `rustfs_bucket_on_demand_migration` no longer fails during plan when `filter`, `policy`, `source.tls` or `policy.source_timeout` is omitted. Terraform plans an omitted Optional+Computed block as an unknown object; the provider now decodes that object, sends the documented defaults, and records the server's concrete values (or a null `filter`) in state. The schema and existing state are unchanged.
+
 ## [0.11.1] - 2026-12-12
 
 IMPROVEMENTS:
