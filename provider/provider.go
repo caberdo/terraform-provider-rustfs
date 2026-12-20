@@ -42,6 +42,7 @@ type RustfsProviderModel struct {
 	AccessKey    types.String `tfsdk:"access_key"`
 	SecretKey    types.String `tfsdk:"secret_key"`
 	AccessSecret types.String `tfsdk:"access_secret"`
+	SessionToken types.String `tfsdk:"session_token"`
 	Ssl          types.Bool   `tfsdk:"ssl"`
 	Insecure     types.Bool   `tfsdk:"insecure"`
 }
@@ -77,6 +78,11 @@ func (p *RustfsProvider) Schema(ctx context.Context, req provider.SchemaRequest,
 				Sensitive:          true,
 				Description:        "Secret to be used as pass. Defaults to RUSTFS_SECRET environment variable.",
 				DeprecationMessage: "Use secret_key instead. access_secret will be removed in a future release.",
+			},
+			"session_token": schema.StringAttribute{
+				Optional:    true,
+				Sensitive:   true,
+				Description: "Session token used with temporary STS credentials (for example from AssumeRole or AssumeRoleWithWebIdentity). Defaults to RUSTFS_SESSION_TOKEN environment variable.",
 			},
 			"insecure": schema.BoolAttribute{
 				Optional:    true,
@@ -119,6 +125,7 @@ func (p *RustfsProvider) Configure(ctx context.Context, req provider.ConfigureRe
 
 	accessKey := envOrDefault("RUSTFS_USER", config.AccessKey.ValueString())
 	secretKey := envOrDefault("RUSTFS_SECRET", config.secretKey())
+	sessionToken := envOrDefault("RUSTFS_SESSION_TOKEN", config.SessionToken.ValueString())
 
 	// One transport for both API clients: S3 requests go through the AWS SDK,
 	// admin requests through rustfs.New, and `insecure` has to reach both.
@@ -128,7 +135,7 @@ func (p *RustfsProvider) Configure(ctx context.Context, req provider.ConfigureRe
 
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx,
 		awsconfig.WithRegion("us-east-1"),
-		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(accessKey, secretKey, "")),
+		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(accessKey, secretKey, sessionToken)),
 		awsconfig.WithHTTPClient(httpClient),
 	)
 	if err != nil {
