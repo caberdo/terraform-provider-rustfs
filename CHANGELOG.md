@@ -1,5 +1,20 @@
 ## Unreleased
 
+## [0.12.0] - 2026-12-20
+
+FEATURES:
+- The provider accepts an optional sensitive `session_token` attribute, or
+  `RUSTFS_SESSION_TOKEN` in the environment, for temporary RustFS STS credentials
+  such as those returned by `AssumeRole` or `AssumeRoleWithWebIdentity`. The token
+  is passed to both the S3 client and the admin API client; static `access_key`
+  and `secret_key` behaviour is unchanged when it is unset.
+
+CHORES:
+- Update the acceptance fixture's Terraform CLI pin from `1.11.4` to `1.17.3`, the
+  current stable release, so acceptance runs no longer warn that the pinned CLI
+  is out of date. The provider itself still targets Terraform 1.0+ (plugin
+  protocol 6.0).
+
 ## [0.11.2] - 2026-12-17
 
 BUG FIXES:
