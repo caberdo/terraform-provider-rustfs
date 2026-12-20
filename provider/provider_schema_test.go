@@ -6,6 +6,8 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -52,6 +54,33 @@ func TestProviderSchemaSecretKeyAlias(t *testing.T) {
 	}
 }
 
+func TestProviderSchemaSessionToken(t *testing.T) {
+	p := &RustfsProvider{}
+	var resp provider.SchemaResponse
+	p.Schema(context.Background(), provider.SchemaRequest{}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("schema diagnostics: %v", resp.Diagnostics)
+	}
+
+	attr, ok := resp.Schema.Attributes["session_token"]
+	if !ok {
+		t.Fatal("expected session_token attribute in provider schema")
+	}
+	sessionToken, ok := attr.(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("expected StringAttribute for session_token, got %T", attr)
+	}
+	if !sessionToken.Optional {
+		t.Error("session_token should be optional")
+	}
+	if !sessionToken.Sensitive {
+		t.Error("session_token should be marked sensitive")
+	}
+	if !strings.Contains(sessionToken.Description, "RUSTFS_SESSION_TOKEN") {
+		t.Errorf("session_token description %q does not mention RUSTFS_SESSION_TOKEN", sessionToken.Description)
+	}
+}
+
 func TestProviderModelSecretKeyPrecedence(t *testing.T) {
 	model := RustfsProviderModel{
 		SecretKey:    types.StringValue(rotatedSecretKey),
@@ -76,11 +105,13 @@ func TestProviderModelSecretKeyPrecedence(t *testing.T) {
 // overridable from the environment) so no credential literal lives in the
 // source; the tests only need them to be non-empty and distinct.
 var (
-	configuredAccessKey = unitTestCredential("RUSTFS_TEST_ACCESS_KEY", 'c')
-	configuredSecretKey = unitTestCredential("RUSTFS_TEST_SECRET_KEY", 'd')
-	envAccessKey        = unitTestCredential("RUSTFS_TEST_ENV_ACCESS_KEY", 'e')
-	rotatedSecretKey    = unitTestCredential("RUSTFS_TEST_ROTATED_SECRET_KEY", 'r')
-	legacySecretKey     = unitTestCredential("RUSTFS_TEST_LEGACY_SECRET_KEY", 'l')
+	configuredAccessKey    = unitTestCredential("RUSTFS_TEST_ACCESS_KEY", 'c')
+	configuredSecretKey    = unitTestCredential("RUSTFS_TEST_SECRET_KEY", 'd')
+	configuredSessionToken = unitTestCredential("RUSTFS_TEST_SESSION_TOKEN", 't')
+	envAccessKey           = unitTestCredential("RUSTFS_TEST_ENV_ACCESS_KEY", 'e')
+	envSessionToken        = unitTestCredential("RUSTFS_TEST_ENV_SESSION_TOKEN", 'y')
+	rotatedSecretKey       = unitTestCredential("RUSTFS_TEST_ROTATED_SECRET_KEY", 'r')
+	legacySecretKey        = unitTestCredential("RUSTFS_TEST_LEGACY_SECRET_KEY", 'l')
 )
 
 // providerConfigValue builds the framework configuration for the provider
@@ -128,12 +159,14 @@ func configureProviderValue(model RustfsProviderModel) (*provider.ConfigureRespo
 // the http/https scheme the S3 client is built with.
 func TestProviderConfigure(t *testing.T) {
 	cases := []struct {
-		name          string
-		envEndpoint   string
-		envUser       string
-		model         RustfsProviderModel
-		wantEndpoint  string
-		wantAccessKey string
+		name             string
+		envEndpoint      string
+		envUser          string
+		envSessionToken  string
+		model            RustfsProviderModel
+		wantEndpoint     string
+		wantAccessKey    string
+		wantSessionToken string
 	}{
 		{
 			name:          "configured endpoint over a plain http transport",
@@ -193,6 +226,28 @@ func TestProviderConfigure(t *testing.T) {
 			wantEndpoint:  "http://cfghost:9001",
 			wantAccessKey: configuredAccessKey,
 		},
+		{
+			name:             "configured session token is passed to S3 credentials",
+			model:            RustfsProviderModel{Endpoint: types.StringValue("cfghost:9001"), AccessKey: types.StringValue(configuredAccessKey), SecretKey: types.StringValue(configuredSecretKey), SessionToken: types.StringValue(configuredSessionToken)},
+			wantEndpoint:     "http://cfghost:9001",
+			wantAccessKey:    configuredAccessKey,
+			wantSessionToken: configuredSessionToken,
+		},
+		{
+			name:             "session token environment variable wins over the provider block",
+			envSessionToken:  envSessionToken,
+			model:            RustfsProviderModel{Endpoint: types.StringValue("cfghost:9001"), AccessKey: types.StringValue(configuredAccessKey), SecretKey: types.StringValue(configuredSecretKey), SessionToken: types.StringValue(configuredSessionToken)},
+			wantEndpoint:     "http://cfghost:9001",
+			wantAccessKey:    configuredAccessKey,
+			wantSessionToken: envSessionToken,
+		},
+		{
+			name:             "session token defaults to empty when neither source is set",
+			model:            RustfsProviderModel{Endpoint: types.StringValue("cfghost:9001"), AccessKey: types.StringValue(configuredAccessKey), SecretKey: types.StringValue(configuredSecretKey)},
+			wantEndpoint:     "http://cfghost:9001",
+			wantAccessKey:    configuredAccessKey,
+			wantSessionToken: "",
+		},
 	}
 
 	for _, tc := range cases {
@@ -200,6 +255,7 @@ func TestProviderConfigure(t *testing.T) {
 			t.Setenv("RUSTFS_ENDPOINT", tc.envEndpoint)
 			t.Setenv("RUSTFS_USER", tc.envUser)
 			t.Setenv("RUSTFS_SECRET", "")
+			t.Setenv("RUSTFS_SESSION_TOKEN", tc.envSessionToken)
 
 			resp := configureProvider(t, tc.model)
 
@@ -228,12 +284,16 @@ func TestProviderConfigure(t *testing.T) {
 			if creds.AccessKeyID != tc.wantAccessKey {
 				t.Errorf("access key = %q, want %q", creds.AccessKeyID, tc.wantAccessKey)
 			}
+			if creds.SessionToken != tc.wantSessionToken {
+				t.Errorf("session token = %q, want %q", creds.SessionToken, tc.wantSessionToken)
+			}
 		})
 	}
 
 	t.Run("missing endpoint is reported", func(t *testing.T) {
 		t.Setenv("RUSTFS_ENDPOINT", "")
 		t.Setenv("RUSTFS_USER", "")
+		t.Setenv("RUSTFS_SESSION_TOKEN", "")
 
 		resp := configureProvider(t, RustfsProviderModel{})
 
@@ -246,6 +306,7 @@ func TestProviderConfigure(t *testing.T) {
 
 	t.Run("a scheme that contradicts ssl is rejected", func(t *testing.T) {
 		t.Setenv("RUSTFS_ENDPOINT", "")
+		t.Setenv("RUSTFS_SESSION_TOKEN", "")
 
 		resp := configureProvider(t, RustfsProviderModel{
 			Endpoint: types.StringValue("https://cfghost:9001"),
@@ -261,6 +322,7 @@ func TestProviderConfigure(t *testing.T) {
 
 	t.Run("an endpoint with a path is rejected", func(t *testing.T) {
 		t.Setenv("RUSTFS_ENDPOINT", "")
+		t.Setenv("RUSTFS_SESSION_TOKEN", "")
 
 		resp := configureProvider(t, RustfsProviderModel{
 			Endpoint: types.StringValue("https://cfghost:9001/admin"),
@@ -269,6 +331,132 @@ func TestProviderConfigure(t *testing.T) {
 		assertErrorDiagnostic(t, resp.Diagnostics, "Invalid RUSTFS endpoint",
 			"only host or host:port is accepted, without a path, query or fragment")
 	})
+}
+
+func TestGenerateRustClientConfigSessionToken(t *testing.T) {
+	cases := []struct {
+		name            string
+		envSessionToken string
+		modelSession    string
+		wantToken       string
+	}{
+		{
+			name:         "configured session token is copied to the admin config",
+			modelSession: configuredSessionToken,
+			wantToken:    configuredSessionToken,
+		},
+		{
+			name:            "environment session token wins over the provider block",
+			envSessionToken: envSessionToken,
+			modelSession:    configuredSessionToken,
+			wantToken:       envSessionToken,
+		},
+		{
+			name:      "empty session token when neither source is set",
+			wantToken: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("RUSTFS_USER", "")
+			t.Setenv("RUSTFS_SECRET", "")
+			t.Setenv("RUSTFS_SESSION_TOKEN", tc.envSessionToken)
+
+			model := RustfsProviderModel{
+				AccessKey: types.StringValue(configuredAccessKey),
+				SecretKey: types.StringValue(configuredSecretKey),
+			}
+			if tc.modelSession != "" {
+				model.SessionToken = types.StringValue(tc.modelSession)
+			}
+
+			cfg := generateRustClientConfig("cfghost:9001", false, model, nil)
+			if cfg.SessionToken != tc.wantToken {
+				t.Errorf("admin config session token = %q, want %q", cfg.SessionToken, tc.wantToken)
+			}
+		})
+	}
+}
+
+func TestProviderConfigureAdminSessionToken(t *testing.T) {
+	cases := []struct {
+		name            string
+		envSessionToken string
+		modelSession    string
+		wantToken       string
+	}{
+		{
+			name:         "configured session token reaches the admin client",
+			modelSession: configuredSessionToken,
+			wantToken:    configuredSessionToken,
+		},
+		{
+			name:            "environment session token wins for the admin client",
+			envSessionToken: envSessionToken,
+			modelSession:    configuredSessionToken,
+			wantToken:       envSessionToken,
+		},
+		{
+			name:      "empty session token leaves the token header unset",
+			wantToken: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				gotToken    string
+				tokenHeader bool
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/probe" {
+					t.Errorf("unexpected admin request path %q", r.URL.Path)
+				}
+				gotToken = r.Header.Get("X-Amz-Security-Token")
+				_, tokenHeader = r.Header["X-Amz-Security-Token"]
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(srv.Close)
+
+			t.Setenv("RUSTFS_ENDPOINT", "")
+			t.Setenv("RUSTFS_USER", "")
+			t.Setenv("RUSTFS_SECRET", "")
+			t.Setenv("RUSTFS_SESSION_TOKEN", tc.envSessionToken)
+
+			model := RustfsProviderModel{
+				Endpoint:  types.StringValue(strings.TrimPrefix(srv.URL, "http://")),
+				AccessKey: types.StringValue(configuredAccessKey),
+				SecretKey: types.StringValue(configuredSecretKey),
+			}
+			if tc.modelSession != "" {
+				model.SessionToken = types.StringValue(tc.modelSession)
+			}
+
+			resp := configureProvider(t, model)
+			requireNoDiagnostics(t, resp.Diagnostics)
+			client, ok := resp.ResourceData.(*AllClient)
+			if !ok {
+				t.Fatalf("expected *AllClient in ResourceData, got %T", resp.ResourceData)
+			}
+
+			httpResp, err := client.RustClient.DoDirectRequest(context.Background(), rustfs.RequestData{
+				Method:  http.MethodGet,
+				RelPath: "probe",
+			})
+			if err != nil {
+				t.Fatalf("admin request failed: %v", err)
+			}
+			defer httpResp.Body.Close()
+
+			if gotToken != tc.wantToken {
+				t.Errorf("X-Amz-Security-Token = %q, want %q", gotToken, tc.wantToken)
+			}
+			if tc.wantToken == "" && tokenHeader {
+				t.Error("expected no X-Amz-Security-Token header when no session token is configured")
+			}
+		})
+	}
 }
 
 func TestProviderMetadata(t *testing.T) {

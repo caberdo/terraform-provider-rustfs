@@ -47,6 +47,9 @@ const (
 type RustfsAdminConfig struct {
 	AccessKey    string
 	AccessSecret string
+	// SessionToken is the temporary STS session token paired with AccessKey
+	// and AccessSecret. Empty signs with long-lived credentials only.
+	SessionToken string
 	// Endpoint is the host[:port] the client dials; Ssl selects the transport.
 	// A scheme in Endpoint is honoured (http/https selects the transport), so a
 	// caller cannot end up at https://https://host. The provider resolves the
@@ -77,6 +80,7 @@ type RustfsAdmin struct {
 	configuredEndpoint string
 	accessKey          string
 	accessSecret       string
+	sessionToken       string
 	userAgent          string
 	retryMaxAttempts   int
 	retryBaseDelay     time.Duration
@@ -184,6 +188,7 @@ func New(config *RustfsAdminConfig) (client RustfsAdmin) {
 	}
 	client.accessKey = config.AccessKey
 	client.accessSecret = config.AccessSecret
+	client.sessionToken = config.SessionToken
 	client.userAgent = config.UserAgent
 	if client.userAgent == "" {
 		client.userAgent = UserAgentForVersion("")
@@ -384,6 +389,7 @@ func (c *RustfsAdmin) signRequest(ctx context.Context, req *http.Request, conten
 	credentials := aws.Credentials{
 		AccessKeyID:     c.accessKey,
 		SecretAccessKey: c.accessSecret,
+		SessionToken:    c.sessionToken,
 	}
 	signer := v4.NewSigner()
 	return signer.SignHTTP(ctx, credentials, req, payloadHash, adminSigningService, adminSigningRegion, time.Now().UTC())

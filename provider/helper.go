@@ -36,6 +36,7 @@ func generateRustClientConfig(hostPort string, ssl bool, model RustfsProviderMod
 		Endpoint:     hostPort,
 		AccessKey:    envOrDefault("RUSTFS_USER", model.AccessKey.ValueString()),
 		AccessSecret: envOrDefault("RUSTFS_SECRET", model.secretKey()),
+		SessionToken: envOrDefault("RUSTFS_SESSION_TOKEN", model.SessionToken.ValueString()),
 		Ssl:          ssl,
 		HTTPClient:   httpClient,
 	}
