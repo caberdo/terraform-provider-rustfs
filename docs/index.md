@@ -168,6 +168,7 @@ Environment variables take precedence when both are set.
 | `endpoint` | `RUSTFS_ENDPOINT` | RustFS server: `host`, `host:port` or `scheme://host[:port]` |
 | `access_key` | `RUSTFS_USER` | Access key / user name |
 | `secret_key` | `RUSTFS_SECRET` | Secret key / password |
+| `session_token` | `RUSTFS_SESSION_TOKEN` | Optional session token used with temporary STS credentials (from `AssumeRole` or `AssumeRoleWithWebIdentity`) |
 
 `endpoint` accepts `host`, `host:port` or `scheme://host[:port]`. An explicit `http`/`https`
 scheme selects the transport and must agree with `ssl` when both are set; without a scheme the
@@ -177,15 +178,22 @@ the endpoint are rejected at plan time, and both API clients always dial the sam
 > **Note:** `access_secret` is deprecated in favour of `secret_key`. Both are supported;
 > when both are set, `secret_key` wins.
 
+`session_token` is optional. Set it together with `access_key` and `secret_key` when using
+temporary RustFS STS credentials, for example those returned by `AssumeRole` or
+`AssumeRoleWithWebIdentity`. Without it the provider signs with the long-lived access key and
+secret key as before. The token is sent to both the S3 client and the admin API client.
+
 ## Example Usage
 
 ### Using provider attributes
 
 ```terraform
 provider "rustfs" {
-  endpoint   = "127.0.0.1:9001"
-  access_key = "admin"
-  secret_key = "secret"
+  endpoint      = "127.0.0.1:9001"
+  access_key    = "admin"
+  secret_key    = "secret"
+  # Optional: only needed with temporary STS credentials
+  # session_token = "temporary-session-token"
 }
 ```
 
@@ -195,6 +203,8 @@ provider "rustfs" {
 export RUSTFS_ENDPOINT=127.0.0.1:9001
 export RUSTFS_USER=admin
 export RUSTFS_SECRET=secret
+# Optional: only needed with temporary STS credentials
+# export RUSTFS_SESSION_TOKEN=temporary-session-token
 ```
 
 ```terraform
@@ -218,4 +228,5 @@ provider "rustfs" {}
 - `endpoint` (String) RustFS server endpoint: host, host:port or scheme://host[:port]. An explicit scheme selects the transport and must agree with ssl when ssl is set; without a scheme the transport follows ssl (plain HTTP by default). A path, query or inline credentials are rejected. Defaults to RUSTFS_ENDPOINT environment variable.
 - `insecure` (Boolean) Insecure skip SSL validation
 - `secret_key` (String, Sensitive) Secret key to be used as pass. Defaults to RUSTFS_SECRET environment variable.
+- `session_token` (String, Sensitive) Session token used with temporary STS credentials (for example from AssumeRole or AssumeRoleWithWebIdentity). Defaults to RUSTFS_SESSION_TOKEN environment variable.
 - `ssl` (Boolean) Use SSL transport

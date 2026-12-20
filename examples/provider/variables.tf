@@ -3,3 +3,10 @@ variable "rustfs_secret" {
   type        = string
   sensitive   = true
 }
+
+variable "rustfs_session_token" {
+  description = "Optional session token for temporary STS credentials. Prefer setting RUSTFS_SESSION_TOKEN in the environment."
+  type        = string
+  sensitive   = true
+  default     = null
+}
