@@ -154,6 +154,15 @@ func TestParseTableBucketARN(t *testing.T) {
 		}
 	}
 
+	// The server owns the ARN shape; an empty account segment is accepted so a
+	// create response in that form is not rejected after the bucket exists.
+	emptyAccount, err := rustfs.ParseTableBucketARN("arn:aws:s3tables:us-east-1::bucket/my-table")
+	if err != nil {
+		t.Errorf("empty account segment should parse: %v", err)
+	} else if emptyAccount.AccountID != "" {
+		t.Errorf("empty account AccountID = %q, want empty", emptyAccount.AccountID)
+	}
+
 	invalid := []struct {
 		raw  string
 		want string
@@ -168,7 +177,6 @@ func TestParseTableBucketARN(t *testing.T) {
 		{raw: "arn:aws-:s3tables:us-east-1:123:bucket/my-table", want: "invalid partition"},
 		{raw: "arn:aws:s3:us-east-1:123:bucket/my-table", want: `service must be "s3tables"`},
 		{raw: "arn:aws:s3tables::123:bucket/my-table", want: "missing region"},
-		{raw: "arn:aws:s3tables:us-east-1::bucket/my-table", want: "only digits"},
 		{raw: "arn:aws:s3tables:us-east-1:abc:bucket/my-table", want: "only digits"},
 		{raw: "arn:aws:s3tables:us-east-1:12x:bucket/my-table", want: "only digits"},
 		{raw: "arn:aws:s3tables:us-east-1:123:bucket/AB", want: "invalid table bucket ARN"},
@@ -278,6 +286,30 @@ func TestS3TablesClientCreateTableBucket(t *testing.T) {
 	}
 	if !strings.HasPrefix(requests[0].userAgent, "terraform-provider-rustfs/") {
 		t.Errorf("User-Agent = %q, want provider identity", requests[0].userAgent)
+	}
+
+	// An empty account segment in the returned ARN must be accepted and usable
+	// for the follow-up GET; rejecting it here would orphan the created bucket.
+	emptyARN := "arn:aws:s3tables:us-east-1::bucket/my-table"
+	adminEmpty, emptyFixture := newS3TablesFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			writeJSON(w, http.StatusOK, `{"arn":"`+emptyARN+`"}`)
+			return
+		}
+		writeJSON(w, http.StatusOK, `{"arn":"`+emptyARN+`","name":"my-table","ownerAccountId":"123456789012","createdAt":"2026-11-02T10:15:30Z"}`)
+	})
+	gotARN, err := adminEmpty.S3Tables().CreateTableBucket(context.Background(), "my-table")
+	if err != nil {
+		t.Fatalf("CreateTableBucket with empty-account ARN: %v", err)
+	}
+	if gotARN != emptyARN {
+		t.Errorf("arn = %q, want %q", gotARN, emptyARN)
+	}
+	if _, err := adminEmpty.S3Tables().GetTableBucket(context.Background(), gotARN); err != nil {
+		t.Fatalf("GetTableBucket with empty-account ARN: %v", err)
+	}
+	if got := emptyFixture.bucketRequests(); len(got) != 2 {
+		t.Errorf("empty-account ARN requests = %d, want PUT then GET", len(got))
 	}
 }
 

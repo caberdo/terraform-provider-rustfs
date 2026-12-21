@@ -74,7 +74,7 @@ type createTableBucketResponse struct {
 var (
 	tableBucketNamePattern      = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*[a-z0-9]$`)
 	tableBucketPartitionPattern = regexp.MustCompile(`^aws(-[a-z0-9]+)*$`)
-	tableBucketAccountPattern   = regexp.MustCompile(`^[0-9]+$`)
+	tableBucketAccountPattern   = regexp.MustCompile(`^[0-9]*$`)
 )
 
 // ValidateTableBucketName applies the server's table bucket name rules before a
@@ -104,7 +104,9 @@ func ValidateTableBucketName(name string) error {
 // ParseTableBucketARN validates the ARN shape the S3 Tables control plane
 // addresses by (the ARN is a percent-encoded path segment on GET/DELETE) and
 // extracts its parts. The partition must be an aws partition (aws, aws-cn,
-// aws-us-gov, ...) and the account segment must be digits.
+// aws-us-gov, ...) and the account segment may be empty or contain only
+// digits. Allowing an empty account avoids rejecting an ARN the server shapes
+// itself; the live RustFS 1.1.0 ARN shape remains a probe follow-up.
 func ParseTableBucketARN(raw string) (TableBucketARN, error) {
 	const shape = "arn:<partition>:s3tables:<region>:<account>:bucket/<name>"
 	parts := strings.SplitN(raw, ":", 6)
@@ -124,7 +126,7 @@ func ParseTableBucketARN(raw string) (TableBucketARN, error) {
 		return TableBucketARN{}, fmt.Errorf("invalid table bucket ARN %q: missing region (expected %s)", raw, shape)
 	}
 	if !tableBucketAccountPattern.MatchString(parts[4]) {
-		return TableBucketARN{}, fmt.Errorf("invalid table bucket ARN %q: account id %q must contain only digits", raw, parts[4])
+		return TableBucketARN{}, fmt.Errorf("invalid table bucket ARN %q: account id %q must be empty or contain only digits", raw, parts[4])
 	}
 	if !strings.HasPrefix(parts[5], "bucket/") {
 		return TableBucketARN{}, fmt.Errorf("invalid table bucket ARN %q: resource must be bucket/<name> (expected %s)", raw, shape)

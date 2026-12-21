@@ -9,7 +9,7 @@ description: |-
   Requires RustFS 1.1.0 or later; older servers fail with a version-aware diagnostic before any request. The gateway signs with service s3tables and the region selected from RUSTFS_REGION (the first comma-separated entry, trimmed; default us-east-1; never the admin API's us-east-01). RustFS rejects a credential scope region that differs from the server's RUSTFS_REGION, and the table bucket ARN region must match: the provider checks the ARN region before sending a request and reports a clear region-mismatch diagnostic.
   name is create-only (RequiresReplace). RustFS 1.1.0 accepts only name when creating a table bucket (no encryption configuration) and returns only the ARN, so the provider follows the create with a read; if that read fails, the apply fails and reports the ARN left on the server.
   Addressing and import
-  The control plane addresses table buckets by percent-encoded ARN (arn:aws:s3tables:<region>:<account>:bucket/<name>), so state stores arn and Read/Delete use it. Import takes the table bucket ARN only; bare bucket names are rejected with a diagnostic because the route does not accept them. Destroy deletes the table bucket; a missing bucket (NotFoundException) is treated as already gone.
+  The control plane addresses table buckets by percent-encoded ARN (arn:aws:s3tables:<region>:<account>:bucket/<name>), so state stores arn and Read/Delete use it. The account segment may be empty or numeric; the provider accepts both because the server owns the ARN shape. Import takes the table bucket ARN only; bare bucket names are rejected with a diagnostic because the route does not accept them. Destroy deletes the table bucket; a missing bucket (NotFoundException) is treated as already gone.
 ---
 
 # rustfs_s3_table_bucket Resource
@@ -28,7 +28,7 @@ Requires RustFS 1.1.0 or later; older servers fail with a version-aware diagnost
 
 ### Addressing and import
 
-The control plane addresses table buckets by percent-encoded ARN (`arn:aws:s3tables:<region>:<account>:bucket/<name>`), so state stores `arn` and `Read`/`Delete` use it. Import takes the table bucket **ARN only**; bare bucket names are rejected with a diagnostic because the route does not accept them. `Destroy` deletes the table bucket; a missing bucket (`NotFoundException`) is treated as already gone.
+The control plane addresses table buckets by percent-encoded ARN (`arn:aws:s3tables:<region>:<account>:bucket/<name>`), so state stores `arn` and `Read`/`Delete` use it. The account segment may be empty or numeric; the provider accepts both because the server owns the ARN shape. Import takes the table bucket **ARN only**; bare bucket names are rejected with a diagnostic because the route does not accept them. `Destroy` deletes the table bucket; a missing bucket (`NotFoundException`) is treated as already gone.
 
 ## Example Usage
 
