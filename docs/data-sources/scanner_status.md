@@ -2,12 +2,12 @@
 page_title: "rustfs_scanner_status Data Source - rustfs"
 subcategory: ""
 description: |-
-  Runtime status of the RustFS object scanner (GET /rustfs/admin/v3/scanner/status): cycle state, the last completed cycle and its counters, usage publication and heal observation, and data-movement pause state. The scanner's tuning knobs stay in the scanner subsystem of rustfs_config or in the server environment; this data source only observes them. RustFS 1.0.5 adds the usage-publication and heal-observation blocks; on 1.0.1 through 1.0.4 their attributes are null and the read still succeeds. Heal observation is read-only: this data source never starts, pauses or cancels a heal.
+  Runtime status of the RustFS object scanner (GET /rustfs/admin/v3/scanner/status): cycle state, the last completed cycle and its counters, usage publication and heal observation, and data-movement pause state. The scanner's tuning knobs stay in the scanner subsystem of rustfs_config or in the server environment; this data source only observes them. RustFS 1.0.5 adds the usage-publication and heal-observation blocks; on 1.0.1 through 1.0.4 their attributes are null and the read still succeeds. RustFS 1.1.0 adds the node-local delete-recovery worker snapshot (delete_recovery_*), which is null on older servers and until the local store registers its recovery worker. Heal observation and delete recovery are read-only: this data source never starts, pauses or cancels a heal or recovery work.
 ---
 
 # rustfs_scanner_status Data Source
 
-Runtime status of the RustFS object scanner (GET /rustfs/admin/v3/scanner/status): cycle state, the last completed cycle and its counters, usage publication and heal observation, and data-movement pause state. The scanner's tuning knobs stay in the `scanner` subsystem of `rustfs_config` or in the server environment; this data source only observes them. RustFS 1.0.5 adds the usage-publication and heal-observation blocks; on 1.0.1 through 1.0.4 their attributes are null and the read still succeeds. Heal observation is read-only: this data source never starts, pauses or cancels a heal.
+Runtime status of the RustFS object scanner (GET /rustfs/admin/v3/scanner/status): cycle state, the last completed cycle and its counters, usage publication and heal observation, and data-movement pause state. The scanner's tuning knobs stay in the `scanner` subsystem of `rustfs_config` or in the server environment; this data source only observes them. RustFS 1.0.5 adds the usage-publication and heal-observation blocks; on 1.0.1 through 1.0.4 their attributes are null and the read still succeeds. RustFS 1.1.0 adds the node-local delete-recovery worker snapshot (`delete_recovery_*`), which is null on older servers and until the local store registers its recovery worker. Heal observation and delete recovery are read-only: this data source never starts, pauses or cancels a heal or recovery work.
 
 ## Example Usage
 
@@ -70,6 +70,13 @@ output "scanner_heal_observation" {
 - `cycle_recovery_state` (String) Scanner cycle-recovery state on this node, for example `healthy` or `recovery-required`.
 - `cycles_completed` (Number) Number of cycle completions retained in the status window.
 - `data_movement_paused` (Boolean) Whether a pool decommission or rebalance currently pauses scanner metadata publication.
+- `delete_recovery_blocked` (Number) Queued delete-recovery keys blocked by a retry reason (`blocked`). Null when the block is absent.
+- `delete_recovery_corrupt` (Number) Queued delete-recovery keys whose evidence is corrupt (`corrupt`). Null when the block is absent.
+- `delete_recovery_failed` (Number) Queued delete-recovery keys that failed (`failed`). Null when the block is absent.
+- `delete_recovery_in_flight` (Number) Delete-recovery keys currently being processed on this node (`in_flight`, a subset of `pending_keys`). Null when the block is absent.
+- `delete_recovery_missing_quorum_waiters` (Number) Queued delete-recovery keys waiting for quorum participants (`missing_quorum_waiters`). Null when the block is absent.
+- `delete_recovery_pending_keys` (Number) Distinct delete-recovery keys queued or in flight on this node, including retries, from `delete_recovery_status.pending_keys`. Null on older servers and while no local recovery worker is registered. An empty queue alone does not prove discovery has settled every on-disk record; `status_json` carries the whole block.
+- `delete_recovery_rescan_pending` (Boolean) Whether a delete-transaction discovery rescan is outstanding on this node (`rescan_pending`). Null when the block is absent.
 - `disabled_reason` (String) Why the scanner is disabled, when it is.
 - `effective_cycle_interval_seconds` (Number) Effective interval between scanner cycles, including clean-idle backoff.
 - `enabled` (Boolean) Whether the scanner is enabled on this server.

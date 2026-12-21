@@ -24,6 +24,10 @@ const FeatureScannerCycleStateReset Feature = "scanner cycle-state reset"
 // (POST /rustfs/admin/v3/scanner/usage-state/reset).
 const FeatureScannerUsageStateReset Feature = "scanner usage-state reset"
 
+// FeatureScannerDeleteRecoveryStatus is the delete_recovery_status block
+// RustFS 1.1.0 adds to GET /rustfs/admin/v3/scanner/status.
+const FeatureScannerDeleteRecoveryStatus Feature = "scanner delete recovery status"
+
 // ScannerStatus is the slice of GET /v3/scanner/status the provider surfaces.
 //
 // The status payload is large and grows between RustFS releases; RawJSON keeps
@@ -63,6 +67,25 @@ type ScannerStatus struct {
 	// which do not send them.
 	UsagePublication *ScannerUsagePublication
 	HealObservation  *ScannerHealObservation
+
+	// DeleteRecoveryStatus is the node-local delete-recovery worker snapshot
+	// RustFS 1.1.0 adds at the top level. It stays nil on older servers and
+	// until the local store registers its recovery worker.
+	DeleteRecoveryStatus *ScannerDeleteRecoveryStatus
+}
+
+// ScannerDeleteRecoveryStatus is the node-local delete_recovery_status block.
+// The counts describe queued retry work; an empty queue alone does not prove
+// all on-disk records were discovered or settled. Discovery can still find
+// more records.
+type ScannerDeleteRecoveryStatus struct {
+	PendingKeys          uint64
+	InFlight             uint64
+	MissingQuorumWaiters uint64
+	Blocked              uint64
+	Corrupt              uint64
+	Failed               uint64
+	RescanPending        bool
 }
 
 // ScannerUsagePublication is the metrics.usage_publication block: one local
@@ -167,6 +190,18 @@ type scannerHealObservationBlock struct {
 	IntegrityState string `json:"integrity_state"`
 }
 
+// scannerDeleteRecoveryStatusBlock is the wire shape of the 1.1.0
+// delete_recovery_status object. Unknown keys are ignored.
+type scannerDeleteRecoveryStatusBlock struct {
+	PendingKeys          uint64 `json:"pending_keys"`
+	InFlight             uint64 `json:"in_flight"`
+	MissingQuorumWaiters uint64 `json:"missing_quorum_waiters"`
+	Blocked              uint64 `json:"blocked"`
+	Corrupt              uint64 `json:"corrupt"`
+	Failed               uint64 `json:"failed"`
+	RescanPending        bool   `json:"rescan_pending"`
+}
+
 type scannerStatusEnvelope struct {
 	Enabled        bool    `json:"enabled"`
 	DisabledReason *string `json:"disabled_reason"`
@@ -201,7 +236,10 @@ type scannerStatusEnvelope struct {
 	// HealObservation is a pointer for the same reason: pre-1.0.5 servers omit
 	// the block.
 	HealObservation *scannerHealObservationBlock `json:"heal_observation"`
-	CycleSchedule   struct {
+	// DeleteRecoveryStatus is the top-level 1.1.0 block; pointer for the same
+	// reason as the other optional blocks.
+	DeleteRecoveryStatus *scannerDeleteRecoveryStatusBlock `json:"delete_recovery_status"`
+	CycleSchedule        struct {
 		EffectiveIntervalSeconds     uint64 `json:"effective_interval_seconds"`
 		UsageBootstrapRebuildPending bool   `json:"usage_bootstrap_rebuild_pending"`
 	} `json:"cycle_schedule"`
@@ -310,6 +348,18 @@ func (c *RustfsAdmin) GetScannerStatus(ctx context.Context) (ScannerStatus, erro
 		status.HealObservation = observation
 	}
 
+	if block := envelope.DeleteRecoveryStatus; block != nil {
+		status.DeleteRecoveryStatus = &ScannerDeleteRecoveryStatus{
+			PendingKeys:          block.PendingKeys,
+			InFlight:             block.InFlight,
+			MissingQuorumWaiters: block.MissingQuorumWaiters,
+			Blocked:              block.Blocked,
+			Corrupt:              block.Corrupt,
+			Failed:               block.Failed,
+			RescanPending:        block.RescanPending,
+		}
+	}
+
 	return status, nil
 }
 
@@ -408,5 +458,9 @@ func init() {
 	})
 	registerFeature(FeatureScannerUsageStateReset, featureSpec{
 		route: "POST /rustfs/admin/v3/scanner/usage-state/reset",
+	})
+	registerFeature(FeatureScannerDeleteRecoveryStatus, featureSpec{
+		route:      "GET /rustfs/admin/v3/scanner/status",
+		minVersion: &Version{Major: 1, Minor: 1, Patch: 0, Raw: "1.1.0"},
 	})
 }

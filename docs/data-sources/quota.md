@@ -30,5 +30,6 @@ output "quota_bytes" {
 
 ### Read-Only
 
+- `metadata_reload` (String) Peer metadata reload status (`complete`, `incomplete` or `unknown`) if the server reports it. Null on GET, which omits the 1.1.0 mutation-only field.
 - `quota` (Number) Bytes of the quota
 - `quota_type` (String) Type of the quota, e.g. HARD

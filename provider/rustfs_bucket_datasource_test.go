@@ -240,8 +240,13 @@ func TestBucketsDataSourceSchema(t *testing.T) {
 	sch := dataSourceSchemaOf(t, NewBucketsDataSource())
 
 	attrs := sch.GetAttributes()
-	if len(attrs) != 1 {
-		t.Errorf("expected 1 attribute, got %d: %v", len(attrs), attrs)
+	for _, name := range []string{"prefix", "max_buckets", "continuation_token", "bucket_region", "is_truncated", "buckets"} {
+		if _, ok := attrs[name]; !ok {
+			t.Errorf("expected %s attribute", name)
+		}
+		if attrs[name].GetDescription() == "" {
+			t.Errorf("attribute %s has no description", name)
+		}
 	}
 	buckets, ok := attrs["buckets"].(datasourceschema.ListNestedAttribute)
 	if !ok {
@@ -254,6 +259,9 @@ func TestBucketsDataSourceSchema(t *testing.T) {
 		if attr.GetDescription() == "" {
 			t.Errorf("nested attribute %s has no description", name)
 		}
+	}
+	if _, ok := buckets.NestedObject.Attributes["region"]; !ok {
+		t.Error("nested buckets must expose region")
 	}
 }
 
