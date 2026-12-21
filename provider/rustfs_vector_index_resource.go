@@ -151,10 +151,13 @@ func (r *vectorIndexResource) Schema(_ context.Context, _ resource.SchemaRequest
 			},
 			"metadata_configuration": schema.SingleNestedAttribute{
 				Optional: true,
+				Computed: true,
 				Description: "Metadata configuration fixed at index creation. RustFS returns this block " +
-					"only when at least one metadata key or text-search field is configured. Changing it " +
+					"only when at least one metadata key or text-search field is configured; configured " +
+					"fields are preserved in state if the server omits or normalizes them. Changing it " +
 					"forces a new index.",
 				PlanModifiers: []planmodifier.Object{
+					objectplanmodifier.UseStateForUnknown(),
 					objectplanmodifier.RequiresReplace(),
 				},
 				Attributes: map[string]schema.Attribute{
@@ -180,10 +183,15 @@ func (r *vectorIndexResource) Schema(_ context.Context, _ resource.SchemaRequest
 									Description: "Metadata key made searchable (1 to 63 characters).",
 								},
 								"language": schema.StringAttribute{
-									Optional:    true,
-									Description: "Optional analyzer language: en, fr, es, pt, it, de, nl, zh, ja or ko.",
+									Optional: true,
+									Computed: true,
+									Description: "Optional analyzer language: en, fr, es, pt, it, de, nl, zh, ja or ko. " +
+										"When omitted, the server-reported or configured value is preserved.",
 									Validators: []validator.String{
 										stringvalidator.OneOf(vectorTextSearchLanguages...),
+									},
+									PlanModifiers: []planmodifier.String{
+										stringplanmodifier.UseStateForUnknown(),
 									},
 								},
 								"status": schema.StringAttribute{
@@ -204,7 +212,8 @@ func (r *vectorIndexResource) Schema(_ context.Context, _ resource.SchemaRequest
 				Computed: true,
 				Description: "Server-side encryption of the index. When omitted the index inherits the " +
 					"vector bucket encryption and the server reports the effective configuration; " +
-					"unencrypted indexes omit it. Changing it forces a new index.",
+					"unencrypted indexes omit it. Configured values are preserved in state if the server " +
+					"omits the block or fields. Changing it forces a new index.",
 				PlanModifiers: []planmodifier.Object{
 					objectplanmodifier.UseStateForUnknown(),
 					objectplanmodifier.RequiresReplace(),
@@ -321,6 +330,238 @@ func buildCreateVectorIndexInput(ctx context.Context, plan vectorIndexModel) (ru
 	return input, nil
 }
 
+// sameVectorStringSet reports whether left and right contain the same
+// elements regardless of order (including duplicates, as multisets).
+func sameVectorStringSet(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	counts := make(map[string]int, len(left))
+	for _, value := range left {
+		counts[value]++
+	}
+	for _, value := range right {
+		counts[value]--
+		if counts[value] < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// mergeVectorTextSearchConfig keeps configured/prior values for fields the
+// server omits (for example language on a server that does not echo it) while
+// preferring server-reported values where present and resolving any unknown
+// plan values so they never reach state.
+func mergeVectorTextSearchConfig(prior vectorTextSearchConfigModel, incoming rustfs.VectorTextSearchConfiguration) vectorTextSearchConfigModel {
+	item := vectorTextSearchConfigModel{
+		MetadataKey: types.StringValue(incoming.MetadataKey),
+		Language:    prior.Language,
+		Status:      prior.Status,
+	}
+	if item.Language.IsUnknown() {
+		item.Language = types.StringNull()
+	}
+	if incoming.Language != "" {
+		item.Language = types.StringValue(incoming.Language)
+	} else if !item.Language.IsNull() && item.Language.ValueString() == "" {
+		item.Language = types.StringNull()
+	}
+	if item.Status.IsUnknown() {
+		item.Status = types.StringNull()
+	}
+	if incoming.Status != "" {
+		item.Status = types.StringValue(incoming.Status)
+	}
+	return item
+}
+
+// vectorIndexMetadataConfigured reports whether metadata carries a known plan
+// value. An Optional+Computed block that was omitted in configuration can
+// decode as a pointer whose fields are all unknown; preserving that would put
+// unknown values into state when the server omits the block.
+func vectorIndexMetadataConfigured(metadata *vectorIndexMetadataModel) bool {
+	if metadata == nil {
+		return false
+	}
+	if !metadata.NonFilterableMetadataKeys.IsUnknown() {
+		return true
+	}
+	for _, field := range metadata.TextSearchConfigurations {
+		if !field.MetadataKey.IsUnknown() {
+			return true
+		}
+	}
+	return false
+}
+
+// vectorIndexEncryptionConfigured reports whether the encryption block carries
+// a known plan value, using the same unknown-plan guard as metadata.
+func vectorIndexEncryptionConfigured(encryption *vectorIndexEncryptionModel) bool {
+	if encryption == nil {
+		return false
+	}
+	return !encryption.SSEType.IsUnknown() || !encryption.KMSKeyARN.IsUnknown()
+}
+
+func applyVectorIndexMetadata(ctx context.Context, model *vectorIndexModel, incoming *rustfs.VectorIndexMetadataConfiguration) diag.Diagnostics {
+	var diags diag.Diagnostics
+	existing := model.MetadataConfiguration
+	if incoming == nil {
+		// A configured metadata block is immutable and the server may omit it
+		// (for example when normalizing an empty configuration). Keep the
+		// configured block rather than reporting a diff, but drop an unknown
+		// plan placeholder and resolve any unknown field so no unknown value
+		// reaches state.
+		if existing == nil {
+			return diags
+		}
+		if !vectorIndexMetadataConfigured(existing) {
+			model.MetadataConfiguration = nil
+			return diags
+		}
+		model.MetadataConfiguration = sanitizeVectorIndexMetadata(existing)
+		return diags
+	}
+
+	metadata := &vectorIndexMetadataModel{
+		NonFilterableMetadataKeys: types.ListNull(types.StringType),
+	}
+	if existing != nil && !existing.NonFilterableMetadataKeys.IsNull() && !existing.NonFilterableMetadataKeys.IsUnknown() {
+		metadata.NonFilterableMetadataKeys = existing.NonFilterableMetadataKeys
+	}
+	if len(incoming.NonFilterableMetadataKeys) > 0 {
+		var existingKeys []string
+		if existing != nil && !existing.NonFilterableMetadataKeys.IsNull() && !existing.NonFilterableMetadataKeys.IsUnknown() {
+			diags.Append(existing.NonFilterableMetadataKeys.ElementsAs(ctx, &existingKeys, false)...)
+			if diags.HasError() {
+				return diags
+			}
+		}
+		if existing == nil || !sameVectorStringSet(existingKeys, incoming.NonFilterableMetadataKeys) {
+			list, listDiags := types.ListValueFrom(ctx, types.StringType, incoming.NonFilterableMetadataKeys)
+			diags.Append(listDiags...)
+			if listDiags.HasError() {
+				return diags
+			}
+			metadata.NonFilterableMetadataKeys = list
+		}
+	}
+
+	incomingByKey := make(map[string]rustfs.VectorTextSearchConfiguration, len(incoming.TextSearchConfigurations))
+	for _, field := range incoming.TextSearchConfigurations {
+		incomingByKey[field.MetadataKey] = field
+	}
+	seen := make(map[string]struct{}, len(incoming.TextSearchConfigurations))
+	if existing != nil {
+		for _, prior := range existing.TextSearchConfigurations {
+			if prior.MetadataKey.IsNull() || prior.MetadataKey.IsUnknown() {
+				continue
+			}
+			key := prior.MetadataKey.ValueString()
+			if field, ok := incomingByKey[key]; ok {
+				metadata.TextSearchConfigurations = append(metadata.TextSearchConfigurations, mergeVectorTextSearchConfig(prior, field))
+				seen[key] = struct{}{}
+				continue
+			}
+			// Preserve a configured field the server omitted.
+			preserved := prior
+			if preserved.Language.IsUnknown() {
+				preserved.Language = types.StringNull()
+			}
+			if preserved.Status.IsUnknown() {
+				preserved.Status = types.StringNull()
+			}
+			metadata.TextSearchConfigurations = append(metadata.TextSearchConfigurations, preserved)
+		}
+	}
+	for _, field := range incoming.TextSearchConfigurations {
+		if _, ok := seen[field.MetadataKey]; ok {
+			continue
+		}
+		metadata.TextSearchConfigurations = append(
+			metadata.TextSearchConfigurations,
+			mergeVectorTextSearchConfig(vectorTextSearchConfigModel{}, field),
+		)
+	}
+	model.MetadataConfiguration = metadata
+	return diags
+}
+
+// sanitizeVectorIndexMetadata resolves unknown Optional+Computed values to
+// null while leaving known configured fields intact.
+func sanitizeVectorIndexMetadata(metadata *vectorIndexMetadataModel) *vectorIndexMetadataModel {
+	if metadata == nil {
+		return nil
+	}
+	cleaned := &vectorIndexMetadataModel{
+		NonFilterableMetadataKeys: metadata.NonFilterableMetadataKeys,
+	}
+	if cleaned.NonFilterableMetadataKeys.IsUnknown() || cleaned.NonFilterableMetadataKeys.IsNull() {
+		cleaned.NonFilterableMetadataKeys = types.ListNull(types.StringType)
+	}
+	for _, field := range metadata.TextSearchConfigurations {
+		if field.MetadataKey.IsNull() || field.MetadataKey.IsUnknown() {
+			continue
+		}
+		if field.Language.IsUnknown() {
+			field.Language = types.StringNull()
+		}
+		if field.Status.IsUnknown() {
+			field.Status = types.StringNull()
+		}
+		cleaned.TextSearchConfigurations = append(cleaned.TextSearchConfigurations, field)
+	}
+	if len(cleaned.TextSearchConfigurations) == 0 {
+		cleaned.TextSearchConfigurations = nil
+	}
+	return cleaned
+}
+
+func applyVectorIndexEncryption(model *vectorIndexModel, incoming *rustfs.VectorIndexEncryptionConfiguration) {
+	if incoming == nil {
+		// Preserve configured encryption when the server omits the block, but
+		// drop an all-unknown Optional+Computed plan placeholder and resolve
+		// any unknown field so no unknown value reaches state.
+		if model.EncryptionConfiguration == nil {
+			return
+		}
+		if !vectorIndexEncryptionConfigured(model.EncryptionConfiguration) {
+			model.EncryptionConfiguration = nil
+			return
+		}
+		if model.EncryptionConfiguration.SSEType.IsUnknown() {
+			model.EncryptionConfiguration.SSEType = types.StringNull()
+		}
+		if model.EncryptionConfiguration.KMSKeyARN.IsUnknown() {
+			model.EncryptionConfiguration.KMSKeyARN = types.StringNull()
+		}
+		return
+	}
+
+	encryption := &vectorIndexEncryptionModel{
+		SSEType:   types.StringNull(),
+		KMSKeyARN: types.StringNull(),
+	}
+	if existing := model.EncryptionConfiguration; existing != nil {
+		encryption.SSEType = existing.SSEType
+		encryption.KMSKeyARN = existing.KMSKeyARN
+	}
+	if encryption.SSEType.IsUnknown() {
+		encryption.SSEType = types.StringNull()
+	}
+	if encryption.KMSKeyARN.IsUnknown() {
+		encryption.KMSKeyARN = types.StringNull()
+	}
+	if incoming.SSEType != "" {
+		encryption.SSEType = types.StringValue(incoming.SSEType)
+	}
+	if incoming.KMSKeyARN != "" {
+		encryption.KMSKeyARN = types.StringValue(incoming.KMSKeyARN)
+	}
+	model.EncryptionConfiguration = encryption
+}
+
 func applyVectorIndex(ctx context.Context, model *vectorIndexModel, index rustfs.VectorIndex) diag.Diagnostics {
 	var diags diag.Diagnostics
 
@@ -331,61 +572,29 @@ func applyVectorIndex(ctx context.Context, model *vectorIndexModel, index rustfs
 	model.CreationTime = types.StringValue(index.CreatedAt())
 	model.Dimension = types.Int64Value(index.Dimension)
 	model.DistanceMetric = types.StringValue(index.DistanceMetric)
-	if index.DataType != "" {
+
+	// data_type is Optional+Computed defaulting to float32. Prefer the server
+	// value, preserve a configured/known value when the server omits it, and
+	// resolve an unknown create plan to the default.
+	switch {
+	case index.DataType != "":
 		model.DataType = types.StringValue(index.DataType)
-	} else {
-		model.DataType = types.StringNull()
+	case model.DataType.IsNull() || model.DataType.IsUnknown():
+		model.DataType = types.StringValue("float32")
 	}
+	// index_mode is server-reported; preserve a known state value if the
+	// server omits it, and resolve an unknown create plan to null.
 	if index.IndexMode != "" {
 		model.IndexMode = types.StringValue(index.IndexMode)
-	} else {
+	} else if model.IndexMode.IsNull() || model.IndexMode.IsUnknown() {
 		model.IndexMode = types.StringNull()
 	}
 
-	if index.MetadataConfiguration == nil {
-		model.MetadataConfiguration = nil
-	} else {
-		metadata := &vectorIndexMetadataModel{
-			NonFilterableMetadataKeys: types.ListNull(types.StringType),
-		}
-		if len(index.MetadataConfiguration.NonFilterableMetadataKeys) > 0 {
-			list, listDiags := types.ListValueFrom(ctx, types.StringType, index.MetadataConfiguration.NonFilterableMetadataKeys)
-			diags.Append(listDiags...)
-			metadata.NonFilterableMetadataKeys = list
-		}
-		for _, field := range index.MetadataConfiguration.TextSearchConfigurations {
-			item := vectorTextSearchConfigModel{
-				MetadataKey: types.StringValue(field.MetadataKey),
-				Language:    types.StringNull(),
-				Status:      types.StringNull(),
-			}
-			if field.Language != "" {
-				item.Language = types.StringValue(field.Language)
-			}
-			if field.Status != "" {
-				item.Status = types.StringValue(field.Status)
-			}
-			metadata.TextSearchConfigurations = append(metadata.TextSearchConfigurations, item)
-		}
-		model.MetadataConfiguration = metadata
+	diags.Append(applyVectorIndexMetadata(ctx, model, index.MetadataConfiguration)...)
+	if diags.HasError() {
+		return diags
 	}
-
-	if index.EncryptionConfiguration == nil {
-		model.EncryptionConfiguration = nil
-	} else {
-		encryption := &vectorIndexEncryptionModel{
-			SSEType:   types.StringNull(),
-			KMSKeyARN: types.StringNull(),
-		}
-		if index.EncryptionConfiguration.SSEType != "" {
-			encryption.SSEType = types.StringValue(index.EncryptionConfiguration.SSEType)
-		}
-		if index.EncryptionConfiguration.KMSKeyARN != "" {
-			encryption.KMSKeyARN = types.StringValue(index.EncryptionConfiguration.KMSKeyARN)
-		}
-		model.EncryptionConfiguration = encryption
-	}
-
+	applyVectorIndexEncryption(model, index.EncryptionConfiguration)
 	return diags
 }
 

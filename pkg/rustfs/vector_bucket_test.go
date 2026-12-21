@@ -759,6 +759,12 @@ func TestServiceErrorCodeClassification(t *testing.T) {
 			wantCode: false,
 		},
 		{
+			name:     "REST JSON message mentioning code is not matched",
+			err:      &rustfs.APIError{StatusCode: 404, Raw: `{"message":"NotFoundException"}`},
+			code:     "NotFoundException",
+			wantCode: false,
+		},
+		{
 			name:     "non-JSON raw body",
 			err:      &rustfs.APIError{StatusCode: 404, Raw: "not json"},
 			code:     "NotFoundException",

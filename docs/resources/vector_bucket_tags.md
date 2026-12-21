@@ -3,7 +3,7 @@ page_title: "rustfs_vector_bucket_tags Resource - rustfs"
 subcategory: ""
 description: |-
   Manage the complete tag set of an S3 Vectors vector bucket in RustFS 1.1.0 or later.
-  This resource owns the full tag set: refresh reads ListTagsForResource and apply sends only the delta through TagResource (added or changed keys) and UntagResource (removed keys). RustFS allows at most 50 tags per resource and requires 1 to 50 tagKeys per untag request; key and value characters follow the AWS tag rules.
+  This resource owns the full tag set: refresh reads ListTagsForResource and apply sends only the delta through TagResource (added or changed keys) and UntagResource (removed keys). Tag updates are not atomic: removals (UntagResource) are sent before additions (TagResource), so if a later call fails, earlier changes remain on the server and the next apply reconciles from a fresh ListTagsForResource. RustFS allows at most 50 tags per resource and requires 1 to 50 tagKeys per untag request; key and value characters follow the AWS tag rules. The provider validates the 50-tag limit at plan time.
   The resource addresses the bucket by its ARN arn:aws:s3vectors:<region>::bucket/<name> on the /tags/{resourceArn} routes. Destroying the resource removes all tags from the vector bucket; the bucket itself is never deleted.
 ---
 
@@ -11,7 +11,7 @@ description: |-
 
 Manage the complete tag set of an S3 Vectors vector bucket in RustFS 1.1.0 or later.
 
-This resource owns the full tag set: refresh reads `ListTagsForResource` and apply sends only the delta through `TagResource` (added or changed keys) and `UntagResource` (removed keys). RustFS allows at most 50 tags per resource and requires 1 to 50 `tagKeys` per untag request; key and value characters follow the AWS tag rules.
+This resource owns the full tag set: refresh reads `ListTagsForResource` and apply sends only the delta through `TagResource` (added or changed keys) and `UntagResource` (removed keys). Tag updates are not atomic: removals (`UntagResource`) are sent before additions (`TagResource`), so if a later call fails, earlier changes remain on the server and the next apply reconciles from a fresh `ListTagsForResource`. RustFS allows at most 50 tags per resource and requires 1 to 50 `tagKeys` per untag request; key and value characters follow the AWS tag rules. The provider validates the 50-tag limit at plan time.
 
 The resource addresses the bucket by its ARN `arn:aws:s3vectors:<region>::bucket/<name>` on the `/tags/{resourceArn}` routes. Destroying the resource removes all tags from the vector bucket; the bucket itself is never deleted.
 
@@ -39,7 +39,7 @@ resource "rustfs_vector_bucket_tags" "example" {
 
 ### Required
 
-- `tags` (Map of String) Complete map of tag key/value pairs to apply to the vector bucket. At most 50 tags are allowed.
+- `tags` (Map of String) Complete map of tag key/value pairs to apply to the vector bucket. At most 50 tags are allowed; keys are 1 to 128 characters and values 0 to 256 characters from the AWS tag character set.
 - `vector_bucket` (String) Name of the vector bucket whose tags are managed. Changing it forces a new tags resource.
 
 ### Read-Only

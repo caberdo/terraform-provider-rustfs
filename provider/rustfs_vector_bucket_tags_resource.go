@@ -6,22 +6,31 @@ package provider
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
+	"unicode/utf8"
 
 	"github.com/caberdo/terraform-provider-rustfs/pkg/rustfs"
+	"github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 )
 
 var (
-	_ resource.Resource                = &vectorBucketTagsResource{}
-	_ resource.ResourceWithImportState = &vectorBucketTagsResource{}
+	_ resource.Resource                   = &vectorBucketTagsResource{}
+	_ resource.ResourceWithImportState    = &vectorBucketTagsResource{}
+	_ resource.ResourceWithValidateConfig = &vectorBucketTagsResource{}
 )
+
+// vectorTagAllowedCharacters mirrors the AWS/RustFS tag character set:
+// Unicode letters, separators and numbers, plus _ . : / = + - @.
+var vectorTagAllowedCharacters = regexp.MustCompile(`^[\p{L}\p{Z}\p{N}_.:/=+\-@]*$`)
 
 // NewVectorBucketTagsResource manages the full tag set of a RustFS S3 Vectors
 // vector bucket.
@@ -50,8 +59,11 @@ func (r *vectorBucketTagsResource) Schema(_ context.Context, _ resource.SchemaRe
 			"or later.\n\n" +
 			"This resource owns the full tag set: refresh reads `ListTagsForResource` and apply sends only " +
 			"the delta through `TagResource` (added or changed keys) and `UntagResource` (removed keys). " +
-			"RustFS allows at most 50 tags per resource and requires 1 to 50 `tagKeys` per untag request; " +
-			"key and value characters follow the AWS tag rules.\n\n" +
+			"Tag updates are not atomic: removals (`UntagResource`) are sent before additions " +
+			"(`TagResource`), so if a later call fails, earlier changes remain on the server and the next " +
+			"apply reconciles from a fresh `ListTagsForResource`. RustFS allows at most 50 tags per " +
+			"resource and requires 1 to 50 `tagKeys` per untag request; key and value characters follow " +
+			"the AWS tag rules. The provider validates the 50-tag limit at plan time.\n\n" +
 			"The resource addresses the bucket by its ARN `arn:aws:s3vectors:<region>::bucket/<name>` on " +
 			"the `/tags/{resourceArn}` routes. Destroying the resource removes all tags from the vector " +
 			"bucket; the bucket itself is never deleted.",
@@ -75,7 +87,11 @@ func (r *vectorBucketTagsResource) Schema(_ context.Context, _ resource.SchemaRe
 				Required:    true,
 				ElementType: types.StringType,
 				Description: "Complete map of tag key/value pairs to apply to the vector bucket. At most " +
-					"50 tags are allowed.",
+					"50 tags are allowed; keys are 1 to 128 characters and values 0 to 256 characters from " +
+					"the AWS tag character set.",
+				Validators: []validator.Map{
+					mapvalidator.SizeAtMost(50),
+				},
 			},
 		},
 	}
@@ -96,6 +112,67 @@ func (r *vectorBucketTagsResource) Configure(_ context.Context, req resource.Con
 	r.client = client
 }
 
+func (r *vectorBucketTagsResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var config vectorBucketTagsModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if config.Tags.IsNull() || config.Tags.IsUnknown() {
+		return
+	}
+
+	elements := config.Tags.Elements()
+	if len(elements) > 50 {
+		resp.Diagnostics.AddError(
+			"Invalid vector bucket tags",
+			fmt.Sprintf("tags may contain at most 50 entries; got %d.", len(elements)),
+		)
+		return
+	}
+	keys := make([]string, 0, len(elements))
+	for key := range elements {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if err := validateVectorTagKey(key); err != nil {
+			resp.Diagnostics.AddError("Invalid vector bucket tags", err.Error())
+			return
+		}
+		value, ok := elements[key].(types.String)
+		if !ok || value.IsNull() || value.IsUnknown() {
+			continue
+		}
+		if err := validateVectorTagValue(key, value.ValueString()); err != nil {
+			resp.Diagnostics.AddError("Invalid vector bucket tags", err.Error())
+			return
+		}
+	}
+}
+
+func validateVectorTagKey(key string) error {
+	if count := utf8.RuneCountInString(key); count < 1 || count > 128 {
+		return fmt.Errorf("tag key %q must be 1 to 128 characters; got %d", key, count)
+	}
+	if !vectorTagAllowedCharacters.MatchString(key) {
+		return fmt.Errorf("tag key %q contains characters outside the allowed AWS tag character set "+
+			"(letters, numbers, separators, _ . : / = + - @)", key)
+	}
+	return nil
+}
+
+func validateVectorTagValue(key, value string) error {
+	if count := utf8.RuneCountInString(value); count > 256 {
+		return fmt.Errorf("value for tag key %q must be 0 to 256 characters; got %d", key, count)
+	}
+	if !vectorTagAllowedCharacters.MatchString(value) {
+		return fmt.Errorf("value for tag key %q contains characters outside the allowed AWS tag "+
+			"character set (letters, numbers, separators, _ . : / = + - @)", key)
+	}
+	return nil
+}
+
 // vectorTagsFromModel converts the configured map into a Go map.
 func vectorTagsFromModel(ctx context.Context, tags types.Map) (map[string]string, error) {
 	values := map[string]string{}
@@ -108,7 +185,9 @@ func vectorTagsFromModel(ctx context.Context, tags types.Map) (map[string]string
 
 // applyVectorTags turns current tags into desired using the minimal delta:
 // removals are sent before additions so replacing tags at the 50-tag limit
-// cannot exceed RustFS's cap while both sets are present.
+// cannot exceed RustFS's cap while both sets are present. The two requests are
+// not atomic: if UntagResource succeeds and TagResource fails, the removed
+// keys stay removed until the next apply reconciles from ListTagsForResource.
 func applyVectorTags(ctx context.Context, service rustfs.ServiceClient, arn string, current, desired map[string]string) error {
 	set, remove := rustfs.VectorTagDelta(current, desired)
 	if len(remove) > 0 {

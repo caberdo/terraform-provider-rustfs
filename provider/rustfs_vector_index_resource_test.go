@@ -6,6 +6,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -15,8 +16,43 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/objectplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
+
+func hasObjectPlanModifier(modifiers []planmodifier.Object, want planmodifier.Object) bool {
+	wantType := fmt.Sprintf("%T", want)
+	for _, modifier := range modifiers {
+		if fmt.Sprintf("%T", modifier) == wantType {
+			return true
+		}
+	}
+	return false
+}
+
+func hasInt64PlanModifier(modifiers []planmodifier.Int64, want planmodifier.Int64) bool {
+	wantType := fmt.Sprintf("%T", want)
+	for _, modifier := range modifiers {
+		if fmt.Sprintf("%T", modifier) == wantType {
+			return true
+		}
+	}
+	return false
+}
+
+func hasStringPlanModifier(modifiers []planmodifier.String, want planmodifier.String) bool {
+	wantType := fmt.Sprintf("%T", want)
+	for _, modifier := range modifiers {
+		if fmt.Sprintf("%T", modifier) == wantType {
+			return true
+		}
+	}
+	return false
+}
 
 const (
 	testVectorIndexARN  = "arn:aws:s3vectors:us-east-1::bucket/vectors-a/index/idx-1"
@@ -82,8 +118,31 @@ func TestVectorIndexResourceSchema(t *testing.T) {
 	assertStringEnumValidator(t, distance.Validators, "cosine", "manhattan")
 
 	dimension, ok := attrs["dimension"].(schema.Int64Attribute)
-	if !ok || !dimension.Required || len(dimension.PlanModifiers) == 0 || len(dimension.Validators) == 0 {
-		t.Errorf("dimension must be a required validated int64 with RequiresReplace")
+	if !ok || !dimension.Required || len(dimension.Validators) == 0 {
+		t.Fatalf("dimension must be a required validated int64")
+	}
+	if !hasInt64PlanModifier(dimension.PlanModifiers, int64planmodifier.RequiresReplace()) {
+		t.Error("dimension must carry RequiresReplace")
+	}
+	rejectedDimension := func(value int64) bool {
+		var vresp validator.Int64Response
+		for _, v := range dimension.Validators {
+			v.ValidateInt64(context.Background(), validator.Int64Request{
+				Path:        path.Root("dimension"),
+				ConfigValue: types.Int64Value(value),
+			}, &vresp)
+		}
+		return vresp.Diagnostics.HasError()
+	}
+	for _, valid := range []int64{1, 4096} {
+		if rejectedDimension(valid) {
+			t.Errorf("dimension validator rejected valid value %d", valid)
+		}
+	}
+	for _, invalid := range []int64{0, 4097} {
+		if !rejectedDimension(invalid) {
+			t.Errorf("dimension validator accepted invalid value %d", invalid)
+		}
 	}
 
 	dataType, ok := attrs["data_type"].(schema.StringAttribute)
@@ -103,20 +162,29 @@ func TestVectorIndexResourceSchema(t *testing.T) {
 	}
 
 	metadata, ok := attrs["metadata_configuration"].(schema.SingleNestedAttribute)
-	if !ok || !metadata.Optional {
-		t.Fatalf("metadata_configuration must be an optional SingleNestedAttribute")
+	if !ok || !metadata.Optional || !metadata.Computed {
+		t.Fatalf("metadata_configuration must be Optional+Computed")
+	}
+	if !hasObjectPlanModifier(metadata.PlanModifiers, objectplanmodifier.RequiresReplace()) {
+		t.Error("metadata_configuration must carry RequiresReplace")
+	}
+	if !hasObjectPlanModifier(metadata.PlanModifiers, objectplanmodifier.UseStateForUnknown()) {
+		t.Error("metadata_configuration must carry UseStateForUnknown")
 	}
 	metadataKeys, ok := metadata.Attributes["non_filterable_metadata_keys"].(schema.ListAttribute)
 	if !ok || !metadataKeys.Optional || len(metadataKeys.Validators) == 0 {
 		t.Error("non_filterable_metadata_keys must be an optional validated list")
 	}
 	textConfigs, ok := metadata.Attributes["text_search_configurations"].(schema.ListNestedAttribute)
-	if !ok || !textConfigs.Optional {
-		t.Fatal("text_search_configurations must be an optional ListNestedAttribute")
+	if !ok || !textConfigs.Optional || len(textConfigs.Validators) == 0 {
+		t.Fatal("text_search_configurations must be an optional validated ListNestedAttribute")
 	}
 	language, ok := textConfigs.NestedObject.Attributes["language"].(schema.StringAttribute)
-	if !ok || !language.Optional {
-		t.Error("language must be optional")
+	if !ok || !language.Optional || !language.Computed {
+		t.Error("language must be Optional+Computed")
+	}
+	if !hasStringPlanModifier(language.PlanModifiers, stringplanmodifier.UseStateForUnknown()) {
+		t.Error("language must carry UseStateForUnknown")
 	}
 	assertStringEnumValidator(t, language.Validators, "en", "xx")
 	status, ok := textConfigs.NestedObject.Attributes["status"].(schema.StringAttribute)
@@ -127,6 +195,12 @@ func TestVectorIndexResourceSchema(t *testing.T) {
 	encryption, ok := attrs["encryption_configuration"].(schema.SingleNestedAttribute)
 	if !ok || !encryption.Optional || !encryption.Computed {
 		t.Fatalf("encryption_configuration must be Optional+Computed")
+	}
+	if !hasObjectPlanModifier(encryption.PlanModifiers, objectplanmodifier.RequiresReplace()) {
+		t.Error("encryption_configuration must carry RequiresReplace")
+	}
+	if !hasObjectPlanModifier(encryption.PlanModifiers, objectplanmodifier.UseStateForUnknown()) {
+		t.Error("encryption_configuration must carry UseStateForUnknown")
 	}
 	sseType, ok := encryption.Attributes["sse_type"].(schema.StringAttribute)
 	if !ok || !sseType.Optional || !sseType.Computed {
@@ -291,7 +365,7 @@ func TestApplyVectorIndex(t *testing.T) {
 		}
 	})
 
-	t.Run("omitted server blocks become null and missing mode/data_type stay null", func(t *testing.T) {
+	t.Run("omitted server fields preserve existing state values", func(t *testing.T) {
 		model := vectorIndexStateModel()
 		index := rustfs.VectorIndex{
 			VectorBucketName: "vectors-a",
@@ -303,13 +377,199 @@ func TestApplyVectorIndex(t *testing.T) {
 		diags := applyVectorIndex(ctx, model, index)
 		requireNoDiagnostics(t, diags)
 		if model.MetadataConfiguration != nil || model.EncryptionConfiguration != nil {
-			t.Errorf("omitted blocks should be nil: %+v / %+v", model.MetadataConfiguration, model.EncryptionConfiguration)
+			t.Errorf("omitted nil blocks should stay nil: %+v / %+v", model.MetadataConfiguration, model.EncryptionConfiguration)
+		}
+		if model.IndexMode.ValueString() != "ENHANCED" {
+			t.Errorf("index_mode should be preserved when server omits it, got %v", model.IndexMode)
+		}
+		if model.DataType.ValueString() != "float32" {
+			t.Errorf("data_type should be preserved when server omits it, got %v", model.DataType)
+		}
+	})
+
+	t.Run("unknown create plan resolves data_type default and index_mode null", func(t *testing.T) {
+		model := vectorIndexCreatePlan()
+		index := rustfs.VectorIndex{
+			VectorBucketName: "vectors-a",
+			Name:             "idx-1",
+			ARN:              testVectorIndexARN,
+			Dimension:        3,
+			DistanceMetric:   "cosine",
+		}
+		diags := applyVectorIndex(ctx, model, index)
+		requireNoDiagnostics(t, diags)
+		if model.DataType.ValueString() != "float32" {
+			t.Errorf("unknown data_type should resolve to float32, got %v", model.DataType)
 		}
 		if !model.IndexMode.IsNull() {
-			t.Errorf("index_mode should be null when server omits it, got %v", model.IndexMode)
+			t.Errorf("unknown index_mode should resolve to null when server omits it, got %v", model.IndexMode)
 		}
-		if !model.DataType.IsNull() {
-			t.Errorf("data_type should remain null when server omits it, got %v", model.DataType)
+	})
+
+	t.Run("preserves configured metadata when server omits the block", func(t *testing.T) {
+		keys, listDiags := types.ListValueFrom(ctx, types.StringType, []string{"private"})
+		requireNoDiagnostics(t, listDiags)
+		model := vectorIndexStateModel()
+		model.MetadataConfiguration = &vectorIndexMetadataModel{
+			NonFilterableMetadataKeys: keys,
+			TextSearchConfigurations: []vectorTextSearchConfigModel{{
+				MetadataKey: types.StringValue("body"),
+				Language:    types.StringValue("en"),
+				Status:      types.StringNull(),
+			}},
+		}
+		index := rustfs.VectorIndex{
+			VectorBucketName: "vectors-a",
+			Name:             "idx-1",
+			ARN:              testVectorIndexARN,
+			Dimension:        3,
+			DistanceMetric:   "cosine",
+		}
+		diags := applyVectorIndex(ctx, model, index)
+		requireNoDiagnostics(t, diags)
+		if model.MetadataConfiguration == nil {
+			t.Fatal("configured metadata_configuration must be preserved when server omits it")
+		}
+		if model.MetadataConfiguration.TextSearchConfigurations[0].Language.ValueString() != "en" {
+			t.Errorf("configured language lost: %+v", model.MetadataConfiguration.TextSearchConfigurations[0])
+		}
+	})
+
+	t.Run("omitted language and configured fields are preserved while server fields merge", func(t *testing.T) {
+		keys, listDiags := types.ListValueFrom(ctx, types.StringType, []string{"first", "second"})
+		requireNoDiagnostics(t, listDiags)
+		model := vectorIndexStateModel()
+		model.MetadataConfiguration = &vectorIndexMetadataModel{
+			NonFilterableMetadataKeys: keys,
+			TextSearchConfigurations: []vectorTextSearchConfigModel{
+				{MetadataKey: types.StringValue("body"), Language: types.StringValue("en"), Status: types.StringValue("ACTIVE")},
+				{MetadataKey: types.StringValue("title"), Language: types.StringValue("fr"), Status: types.StringNull()},
+			},
+		}
+		index := rustfs.VectorIndex{
+			VectorBucketName: "vectors-a",
+			Name:             "idx-1",
+			ARN:              testVectorIndexARN,
+			Dimension:        3,
+			DistanceMetric:   "cosine",
+			MetadataConfiguration: &rustfs.VectorIndexMetadataConfiguration{
+				NonFilterableMetadataKeys: []string{"second", "first"}, // same set, normalized order
+				TextSearchConfigurations: []rustfs.VectorTextSearchConfiguration{
+					{MetadataKey: "body", Status: "BUILDING"}, // language omitted by server
+					{MetadataKey: "summary", Language: "de", Status: "ACTIVE"},
+				},
+			},
+		}
+		diags := applyVectorIndex(ctx, model, index)
+		requireNoDiagnostics(t, diags)
+		var gotKeys []string
+		requireNoDiagnostics(t, model.MetadataConfiguration.NonFilterableMetadataKeys.ElementsAs(ctx, &gotKeys, false))
+		if len(gotKeys) != 2 || gotKeys[0] != "first" || gotKeys[1] != "second" {
+			t.Errorf("non_filterable_metadata_keys = %v, want configured order [first second]", gotKeys)
+		}
+		fields := model.MetadataConfiguration.TextSearchConfigurations
+		if len(fields) != 3 {
+			t.Fatalf("text_search_configurations = %+v, want 3 entries", fields)
+		}
+		if fields[0].MetadataKey.ValueString() != "body" || fields[0].Language.ValueString() != "en" || fields[0].Status.ValueString() != "BUILDING" {
+			t.Errorf("body field = %+v, want preserved language en and server status BUILDING", fields[0])
+		}
+		if fields[1].MetadataKey.ValueString() != "title" || fields[1].Language.ValueString() != "fr" || !fields[1].Status.IsNull() {
+			t.Errorf("title field = %+v, want configured values preserved despite server omission", fields[1])
+		}
+		if fields[2].MetadataKey.ValueString() != "summary" || fields[2].Language.ValueString() != "de" || fields[2].Status.ValueString() != "ACTIVE" {
+			t.Errorf("summary field = %+v, want server values", fields[2])
+		}
+	})
+
+	t.Run("preserves configured encryption when server omits block or fields", func(t *testing.T) {
+		model := vectorIndexStateModel()
+		model.EncryptionConfiguration = &vectorIndexEncryptionModel{
+			SSEType:   types.StringValue("AES256"),
+			KMSKeyARN: types.StringNull(),
+		}
+		index := rustfs.VectorIndex{
+			VectorBucketName: "vectors-a",
+			Name:             "idx-1",
+			ARN:              testVectorIndexARN,
+			Dimension:        3,
+			DistanceMetric:   "cosine",
+		}
+		diags := applyVectorIndex(ctx, model, index)
+		requireNoDiagnostics(t, diags)
+		if model.EncryptionConfiguration == nil || model.EncryptionConfiguration.SSEType.ValueString() != "AES256" {
+			t.Errorf("configured encryption lost when server omits block: %+v", model.EncryptionConfiguration)
+		}
+
+		model.EncryptionConfiguration = &vectorIndexEncryptionModel{
+			SSEType:   types.StringValue("aws:kms"),
+			KMSKeyARN: types.StringValue("arn:aws:kms:us-east-1:123456789012:key/abc"),
+		}
+		index.EncryptionConfiguration = &rustfs.VectorIndexEncryptionConfiguration{SSEType: "aws:kms"}
+		diags = applyVectorIndex(ctx, model, index)
+		requireNoDiagnostics(t, diags)
+		if model.EncryptionConfiguration.KMSKeyARN.ValueString() != "arn:aws:kms:us-east-1:123456789012:key/abc" {
+			t.Errorf("configured kms_key_arn lost when server omits it: %+v", model.EncryptionConfiguration)
+		}
+	})
+
+	t.Run("sanitizes unknown fields in preserved configured blocks", func(t *testing.T) {
+		model := vectorIndexCreatePlan()
+		model.MetadataConfiguration = &vectorIndexMetadataModel{
+			NonFilterableMetadataKeys: types.ListUnknown(types.StringType),
+			TextSearchConfigurations: []vectorTextSearchConfigModel{{
+				MetadataKey: types.StringValue("body"),
+				Language:    types.StringUnknown(),
+				Status:      types.StringUnknown(),
+			}},
+		}
+		model.EncryptionConfiguration = &vectorIndexEncryptionModel{
+			SSEType:   types.StringUnknown(),
+			KMSKeyARN: types.StringValue("arn:aws:kms:us-east-1:123456789012:key/abc"),
+		}
+		index := rustfs.VectorIndex{
+			VectorBucketName: "vectors-a",
+			Name:             "idx-1",
+			ARN:              testVectorIndexARN,
+			Dimension:        3,
+			DistanceMetric:   "cosine",
+		}
+		diags := applyVectorIndex(ctx, model, index)
+		requireNoDiagnostics(t, diags)
+		if model.MetadataConfiguration == nil || !model.MetadataConfiguration.NonFilterableMetadataKeys.IsNull() {
+			t.Errorf("unknown metadata keys should resolve to null: %+v", model.MetadataConfiguration)
+		}
+		field := model.MetadataConfiguration.TextSearchConfigurations[0]
+		if !field.Language.IsNull() || !field.Status.IsNull() {
+			t.Errorf("unknown language/status should resolve to null: %+v", field)
+		}
+		if model.EncryptionConfiguration == nil || !model.EncryptionConfiguration.SSEType.IsNull() ||
+			model.EncryptionConfiguration.KMSKeyARN.ValueString() != "arn:aws:kms:us-east-1:123456789012:key/abc" {
+			t.Errorf("encryption unknown sse_type should resolve to null and keep known kms key: %+v", model.EncryptionConfiguration)
+		}
+	})
+
+	t.Run("drops all-unknown optional blocks when server omits them", func(t *testing.T) {
+		model := vectorIndexCreatePlan()
+		model.MetadataConfiguration = &vectorIndexMetadataModel{
+			NonFilterableMetadataKeys: types.ListUnknown(types.StringType),
+		}
+		model.EncryptionConfiguration = &vectorIndexEncryptionModel{
+			SSEType:   types.StringUnknown(),
+			KMSKeyARN: types.StringUnknown(),
+		}
+		index := rustfs.VectorIndex{
+			VectorBucketName: "vectors-a",
+			Name:             "idx-1",
+			ARN:              testVectorIndexARN,
+			Dimension:        3,
+			DistanceMetric:   "cosine",
+		}
+		diags := applyVectorIndex(ctx, model, index)
+		requireNoDiagnostics(t, diags)
+		if model.MetadataConfiguration != nil || model.EncryptionConfiguration != nil {
+			t.Errorf("unknown optional blocks should resolve to nil, got %+v / %+v",
+				model.MetadataConfiguration, model.EncryptionConfiguration)
 		}
 	})
 
@@ -407,6 +667,64 @@ func TestVectorIndexResourceLifecyclePaths(t *testing.T) {
 		}
 		if create["metadataConfiguration"] == nil || create["encryptionConfiguration"] == nil {
 			t.Errorf("optional blocks missing from CreateIndex body: %s", bodies[0])
+		}
+	})
+
+	t.Run("create: preserves omitted language, metadata and encryption round-trip", func(t *testing.T) {
+		serverIndex := `{"index":{"vectorBucketName":"vectors-a","indexName":"idx-1","indexArn":"` +
+			testVectorIndexARN + `","creationTime":1700000000.0,"dataType":"float32","dimension":128,` +
+			`"distanceMetric":"cosine","metadataConfiguration":{"nonFilterableMetadataKeys":["private"],` +
+			`"textSearchConfigurations":[{"metadataKey":"body","status":"ACTIVE"}]},"indexMode":"ENHANCED"}}`
+		server := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/rustfs/admin/v3/healthinfo" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"version":"refs/tags/1.1.0"}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/CreateIndex" {
+				_, _ = io.WriteString(w, `{"indexArn":"`+testVectorIndexARN+`"}`)
+				return
+			}
+			_, _ = io.WriteString(w, serverIndex)
+		})
+		client := httptestClient(t, server)
+		h := newCRUDHarness(t, NewVectorIndexResource(), client)
+		plan := vectorIndexCreatePlan()
+		keys, listDiags := types.ListValueFrom(context.Background(), types.StringType, []string{"private"})
+		requireNoDiagnostics(t, listDiags)
+		plan.MetadataConfiguration = &vectorIndexMetadataModel{
+			NonFilterableMetadataKeys: keys,
+			TextSearchConfigurations: []vectorTextSearchConfigModel{{
+				MetadataKey: types.StringValue("body"),
+				Language:    types.StringValue("en"),
+				Status:      types.StringUnknown(),
+			}},
+		}
+		plan.EncryptionConfiguration = &vectorIndexEncryptionModel{
+			SSEType:   types.StringValue("AES256"),
+			KMSKeyARN: types.StringNull(),
+		}
+
+		resp := h.create(plan)
+
+		requireNoDiagnostics(t, resp.Diagnostics)
+		var got vectorIndexModel
+		requireNoDiagnostics(t, resp.State.Get(context.Background(), &got))
+		if got.MetadataConfiguration == nil {
+			t.Fatal("metadata_configuration loss after apply")
+		}
+		if got.MetadataConfiguration.TextSearchConfigurations[0].Language.ValueString() != "en" {
+			t.Errorf("configured language en was not preserved: %+v", got.MetadataConfiguration.TextSearchConfigurations[0])
+		}
+		if got.MetadataConfiguration.TextSearchConfigurations[0].Status.ValueString() != "ACTIVE" {
+			t.Errorf("server status was not stored: %+v", got.MetadataConfiguration.TextSearchConfigurations[0])
+		}
+		if got.EncryptionConfiguration == nil || got.EncryptionConfiguration.SSEType.ValueString() != "AES256" {
+			t.Errorf("configured encryption block was not preserved: %+v", got.EncryptionConfiguration)
+		}
+		if got.DataType.ValueString() != "float32" || got.IndexMode.ValueString() != "ENHANCED" {
+			t.Errorf("data_type/index_mode = %v / %v", got.DataType, got.IndexMode)
 		}
 	})
 

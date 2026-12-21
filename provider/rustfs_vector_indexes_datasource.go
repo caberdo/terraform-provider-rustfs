@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
@@ -67,6 +69,9 @@ func (d *vectorIndexesDataSource) Schema(_ context.Context, _ datasource.SchemaR
 				Optional: true,
 				Description: "Optional plain index-name prefix filter (1 to 63 characters). Only indexes " +
 					"whose name starts with this prefix are returned.",
+				Validators: []validator.String{
+					stringvalidator.LengthBetween(1, 63),
+				},
 			},
 			"indexes": schema.ListNestedAttribute{
 				Computed:    true,

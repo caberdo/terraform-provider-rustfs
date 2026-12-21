@@ -8,10 +8,13 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	datasourceschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
@@ -29,6 +32,28 @@ func TestVectorIndexesDataSourceSchema(t *testing.T) {
 	prefix, ok := attrs["prefix"].(datasourceschema.StringAttribute)
 	if !ok || !prefix.Optional {
 		t.Error("prefix must be an optional string attribute")
+	}
+	if !ok || len(prefix.Validators) == 0 {
+		t.Fatal("prefix must carry a length validator")
+	}
+	rejected := func(value string) bool {
+		var resp validator.StringResponse
+		for _, v := range prefix.Validators {
+			v.ValidateString(context.Background(), validator.StringRequest{
+				Path:        path.Root("prefix"),
+				ConfigValue: types.StringValue(value),
+			}, &resp)
+		}
+		return resp.Diagnostics.HasError()
+	}
+	if rejected("pre") {
+		t.Error("prefix validator rejected a valid prefix")
+	}
+	if !rejected("") {
+		t.Error("prefix validator accepted an empty prefix")
+	}
+	if !rejected(strings.Repeat("p", 64)) {
+		t.Error("prefix validator accepted a 64-character prefix")
 	}
 	indexes, ok := attrs["indexes"].(datasourceschema.ListNestedAttribute)
 	if !ok || !indexes.Computed {

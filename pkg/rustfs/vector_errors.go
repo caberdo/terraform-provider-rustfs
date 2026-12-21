@@ -11,10 +11,12 @@ import (
 
 // serviceErrorCode returns the structured error code carried by err. Besides
 // APIError.Code, RustFS 1.1.0 REST-JSON service gateways (S3 Vectors and S3
-// Tables) report the code in the body's "__type" member and the
-// x-amzn-errortype header, while the shared admin JSON error parser only knows
-// the lowercase admin {"code","message"} envelope. Reading "__type" here keeps
-// that parser untouched and still gives callers a real code to classify.
+// Tables) report the code in the response body's "__type" member, while the
+// shared admin JSON error parser only knows the lowercase admin
+// {"code","message"} envelope. APIError does not retain response headers, so
+// the x-amzn-errortype header is not parsed here; reading the body's "__type"
+// keeps the shared parser untouched and still gives callers a real code to
+// classify.
 func serviceErrorCode(err error) string {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) {

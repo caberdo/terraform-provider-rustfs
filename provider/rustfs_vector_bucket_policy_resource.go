@@ -114,6 +114,24 @@ func (r *vectorBucketPolicyResource) ValidateConfig(ctx context.Context, req res
 	}
 }
 
+// putVectorBucketPolicyAndRead writes the policy and reads it back so Create
+// and Update store the server-returned document exactly, even when the server
+// formats or normalizes the JSON differently from the configuration.
+func putVectorBucketPolicyAndRead(ctx context.Context, client *AllClient, bucket, policy string) (string, error) {
+	service := vectorServiceClient(client)
+	if err := service.PutVectorBucketPolicy(ctx, bucket, policy); err != nil {
+		return "", err
+	}
+	stored, err := service.GetVectorBucketPolicy(ctx, bucket)
+	if err != nil {
+		return "", fmt.Errorf("reading the policy back failed: %w", err)
+	}
+	if stored == "" {
+		return "", fmt.Errorf("reading the policy back returned no policy")
+	}
+	return stored, nil
+}
+
 func (r *vectorBucketPolicyResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var plan vectorBucketPolicyModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -122,7 +140,8 @@ func (r *vectorBucketPolicyResource) Create(ctx context.Context, req resource.Cr
 	}
 
 	bucket := plan.VectorBucket.ValueString()
-	if err := vectorServiceClient(r.client).PutVectorBucketPolicy(ctx, bucket, plan.Policy.ValueString()); err != nil {
+	stored, err := putVectorBucketPolicyAndRead(ctx, r.client, bucket, plan.Policy.ValueString())
+	if err != nil {
 		resp.Diagnostics.AddError(
 			"Error creating vector bucket policy",
 			vectorErrorDetail("Could not set vector bucket policy on "+bucket+": ", err),
@@ -130,6 +149,7 @@ func (r *vectorBucketPolicyResource) Create(ctx context.Context, req resource.Cr
 		return
 	}
 
+	plan.Policy = types.StringValue(stored)
 	plan.Id = types.StringValue(bucket)
 	tflog.Trace(ctx, "created a vector bucket policy resource", map[string]any{"vector_bucket": bucket})
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
@@ -175,7 +195,8 @@ func (r *vectorBucketPolicyResource) Update(ctx context.Context, req resource.Up
 	}
 
 	bucket := plan.VectorBucket.ValueString()
-	if err := vectorServiceClient(r.client).PutVectorBucketPolicy(ctx, bucket, plan.Policy.ValueString()); err != nil {
+	stored, err := putVectorBucketPolicyAndRead(ctx, r.client, bucket, plan.Policy.ValueString())
+	if err != nil {
 		resp.Diagnostics.AddError(
 			"Error updating vector bucket policy",
 			vectorErrorDetail("Could not set vector bucket policy on "+bucket+": ", err),
@@ -183,6 +204,7 @@ func (r *vectorBucketPolicyResource) Update(ctx context.Context, req resource.Up
 		return
 	}
 
+	plan.Policy = types.StringValue(stored)
 	plan.Id = types.StringValue(bucket)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }

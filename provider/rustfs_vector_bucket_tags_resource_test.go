@@ -5,6 +5,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
@@ -54,6 +56,116 @@ func TestVectorBucketTagsResourceSchema(t *testing.T) {
 	tags, ok := attrs["tags"].(schema.MapAttribute)
 	if !ok || !tags.Required || tags.ElementType != types.StringType {
 		t.Errorf("tags must be a required map of strings")
+	}
+	if !ok || len(tags.Validators) == 0 {
+		t.Fatal("tags must carry a plan-time validator")
+	}
+	maxTags := map[string]string{}
+	for i := 0; i < 50; i++ {
+		maxTags[fmt.Sprintf("key-%d", i)] = "value"
+	}
+	tooManyTags := map[string]string{}
+	for i := 0; i < 51; i++ {
+		tooManyTags[fmt.Sprintf("key-%d", i)] = "value"
+	}
+	assertMapValidator(t, tags.Validators, testStringMapValue(t, maxTags), testStringMapValue(t, tooManyTags))
+}
+
+func assertMapValidator(t *testing.T, validators []validator.Map, valid, invalid types.Map) {
+	t.Helper()
+	rejected := func(value types.Map) bool {
+		var resp validator.MapResponse
+		for _, v := range validators {
+			v.ValidateMap(context.Background(), validator.MapRequest{
+				Path:        path.Root("tags"),
+				ConfigValue: value,
+			}, &resp)
+		}
+		return resp.Diagnostics.HasError()
+	}
+	if rejected(valid) {
+		t.Error("map validator rejected a valid 50-entry tag map")
+	}
+	if !rejected(invalid) {
+		t.Error("map validator accepted a 51-entry tag map")
+	}
+}
+
+func TestVectorBucketTagsValidateConfig(t *testing.T) {
+	t.Parallel()
+
+	tooMany := map[string]string{}
+	for i := 0; i < 51; i++ {
+		tooMany[fmt.Sprintf("key-%d", i)] = "value"
+	}
+	cases := []struct {
+		name        string
+		tags        types.Map
+		wantSummary string
+		wantDetail  string
+	}{
+		{
+			name: "valid tags pass",
+			tags: testStringMapValue(t, map[string]string{
+				"team name": "platform",
+				"owner":     "a/b:c=d+e-f@g.h",
+			}),
+		},
+		{
+			name: "unknown map is not rejected",
+			tags: types.MapUnknown(types.StringType),
+		},
+		{
+			name:        "more than 50 tags is rejected",
+			tags:        testStringMapValue(t, tooMany),
+			wantSummary: "Invalid vector bucket tags",
+			wantDetail:  "at most 50 entries",
+		},
+		{
+			name:        "overlong tag key is rejected",
+			tags:        testStringMapValue(t, map[string]string{strings.Repeat("k", 129): "value"}),
+			wantSummary: "Invalid vector bucket tags",
+			wantDetail:  "1 to 128 characters",
+		},
+		{
+			name:        "empty tag key is rejected",
+			tags:        testStringMapValue(t, map[string]string{"": "value"}),
+			wantSummary: "Invalid vector bucket tags",
+			wantDetail:  "1 to 128 characters",
+		},
+		{
+			name:        "invalid tag key character is rejected",
+			tags:        testStringMapValue(t, map[string]string{"bad?key": "value"}),
+			wantSummary: "Invalid vector bucket tags",
+			wantDetail:  "tag key",
+		},
+		{
+			name:        "overlong tag value is rejected",
+			tags:        testStringMapValue(t, map[string]string{"key": strings.Repeat("v", 257)}),
+			wantSummary: "Invalid vector bucket tags",
+			wantDetail:  "0 to 256 characters",
+		},
+		{
+			name:        "invalid tag value character is rejected",
+			tags:        testStringMapValue(t, map[string]string{"key": "bad?value"}),
+			wantSummary: "Invalid vector bucket tags",
+			wantDetail:  "value for tag key",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCRUDHarness(t, NewVectorBucketTagsResource(), cannedClient(t, http.StatusOK, ""))
+			resp := h.validateConfig(&vectorBucketTagsModel{
+				VectorBucket: types.StringValue(testVectorBucketName),
+				Id:           types.StringNull(),
+				Tags:         tc.tags,
+			})
+			if tc.wantSummary == "" {
+				requireNoDiagnostics(t, resp.Diagnostics)
+				return
+			}
+			assertErrorDiagnostic(t, resp.Diagnostics, tc.wantSummary, tc.wantDetail)
+		})
 	}
 }
 

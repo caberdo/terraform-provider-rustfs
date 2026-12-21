@@ -87,10 +87,6 @@ func newVectorTestServer(t *testing.T, handler http.HandlerFunc) *vectorTestServ
 	return env
 }
 
-func (s *vectorTestServer) admin() *rustfs.RustfsAdmin {
-	return s.client
-}
-
 func (s *vectorTestServer) service() rustfs.ServiceClient {
 	return s.client.ForService(rustfs.ServiceS3Vectors)
 }

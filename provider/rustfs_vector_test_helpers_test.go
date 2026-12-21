@@ -44,6 +44,13 @@ func vectorRoute(method, pathContains string, status int, body string) requestRo
 	return requestRoute{method: method, pathContains: pathContains, status: status, body: body}
 }
 
+// vectorPolicyResponse encodes a GetVectorBucketPolicy response carrying
+// policy verbatim as a JSON string.
+func vectorPolicyResponse(policy string) string {
+	encoded, _ := json.Marshal(map[string]string{"policy": policy})
+	return string(encoded)
+}
+
 func testStringMapValue(t *testing.T, values map[string]string) types.Map {
 	t.Helper()
 	value, diags := types.MapValueFrom(context.Background(), types.StringType, values)

@@ -65,8 +65,8 @@ output "documents_index_arn" {
 ### Optional
 
 - `data_type` (String) Vector data type. RustFS 1.1.0 models only `float32`, which is the default and is reported back by the server. Changing it forces a new index.
-- `encryption_configuration` (Attributes) Server-side encryption of the index. When omitted the index inherits the vector bucket encryption and the server reports the effective configuration; unencrypted indexes omit it. Changing it forces a new index. (see [below for nested schema](#nestedatt--encryption_configuration))
-- `metadata_configuration` (Attributes) Metadata configuration fixed at index creation. RustFS returns this block only when at least one metadata key or text-search field is configured. Changing it forces a new index. (see [below for nested schema](#nestedatt--metadata_configuration))
+- `encryption_configuration` (Attributes) Server-side encryption of the index. When omitted the index inherits the vector bucket encryption and the server reports the effective configuration; unencrypted indexes omit it. Configured values are preserved in state if the server omits the block or fields. Changing it forces a new index. (see [below for nested schema](#nestedatt--encryption_configuration))
+- `metadata_configuration` (Attributes) Metadata configuration fixed at index creation. RustFS returns this block only when at least one metadata key or text-search field is configured; configured fields are preserved in state if the server omits or normalizes them. Changing it forces a new index. (see [below for nested schema](#nestedatt--metadata_configuration))
 
 ### Read-Only
 
@@ -101,7 +101,7 @@ Required:
 
 Optional:
 
-- `language` (String) Optional analyzer language: en, fr, es, pt, it, de, nl, zh, ja or ko.
+- `language` (String) Optional analyzer language: en, fr, es, pt, it, de, nl, zh, ja or ko. When omitted, the server-reported or configured value is preserved.
 
 Read-Only:
 
