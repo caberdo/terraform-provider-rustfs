@@ -79,14 +79,14 @@ func (r *ReplicationMetadataRepairResource) Schema(_ context.Context, _ resource
 		"or tags on the replication target. `confirm` must repeat the safety target (`legacy_metadata` for the " +
 		"legacy operation, or the exact `bucket` for `replica_tags` and `replica_metadata`); a missing, empty " +
 		"or mismatched `confirm` fails validation and sends no request.\n\n" +
-		"Routes on RustFS 1.1.0:\n" +
-		"- `legacy_metadata` → `POST /rustfs/admin/v3/replication/legacy-metadata` with required query " +
+		"Routes on RustFS 1.1.0:\n\n" +
+		"`legacy_metadata` calls `POST /rustfs/admin/v3/replication/legacy-metadata` with required query " +
 		"`bucket`, `key`, `arn` and `versionId` (from `version_id`). `evidence_json` is an optional " +
 		"operator-supplied `LegacyReplicaRepairEvidence` JSON object; when omitted the request carries no body " +
-		"(the legacy repair without audited evidence).\n" +
-		"- `replica_tags` → `POST /rustfs/admin/v3/replication/replica-tags/{bucket}` with required " +
-		"operator-supplied `ReplicaTagRepairRequest` JSON in `evidence_json`.\n" +
-		"- `replica_metadata` → `POST /rustfs/admin/v3/replication/replica-metadata/{bucket}` with required " +
+		"(the legacy repair without audited evidence).\n\n" +
+		"`replica_tags` calls `POST /rustfs/admin/v3/replication/replica-tags/{bucket}` with required " +
+		"operator-supplied `ReplicaTagRepairRequest` JSON in `evidence_json`.\n\n" +
+		"`replica_metadata` calls `POST /rustfs/admin/v3/replication/replica-metadata/{bucket}` with required " +
 		"operator-supplied `LegacyReplicaRepairEvidence` JSON in `evidence_json`.\n\n" +
 		"When `evidence_json` is sent the provider forwards the exact bytes, computes " +
 		"`x-rustfs-replication-evidence-sha256` from those bytes, and signs the request so the SigV4 " +

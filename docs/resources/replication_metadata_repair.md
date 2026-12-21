@@ -5,7 +5,9 @@ description: |-
   Run one RustFS replication metadata repair.
   RustFS 1.1.0 or later is required. The operations are destructive: they rewrite replica metadata or tags on the replication target. confirm must repeat the safety target (legacy_metadata for the legacy operation, or the exact bucket for replica_tags and replica_metadata); a missing, empty or mismatched confirm fails validation and sends no request.
   Routes on RustFS 1.1.0:
-  legacy_metadata → POST /rustfs/admin/v3/replication/legacy-metadata with required query bucket, key, arn and versionId (from version_id). evidence_json is an optional operator-supplied LegacyReplicaRepairEvidence JSON object; when omitted the request carries no body (the legacy repair without audited evidence).replica_tags → POST /rustfs/admin/v3/replication/replica-tags/{bucket} with required operator-supplied ReplicaTagRepairRequest JSON in evidence_json.replica_metadata → POST /rustfs/admin/v3/replication/replica-metadata/{bucket} with required operator-supplied LegacyReplicaRepairEvidence JSON in evidence_json.
+  legacy_metadata calls POST /rustfs/admin/v3/replication/legacy-metadata with required query bucket, key, arn and versionId (from version_id). evidence_json is an optional operator-supplied LegacyReplicaRepairEvidence JSON object; when omitted the request carries no body (the legacy repair without audited evidence).
+  replica_tags calls POST /rustfs/admin/v3/replication/replica-tags/{bucket} with required operator-supplied ReplicaTagRepairRequest JSON in evidence_json.
+  replica_metadata calls POST /rustfs/admin/v3/replication/replica-metadata/{bucket} with required operator-supplied LegacyReplicaRepairEvidence JSON in evidence_json.
   When evidence_json is sent the provider forwards the exact bytes, computes x-rustfs-replication-evidence-sha256 from those bytes, and signs the request so the SigV4 SignedHeaders cover that digest header. The provider never fabricates evidence or signatures and never retries, polls or loops. version_id reports the target version returned in the x-amz-version-id response header for the signed replica routes.
   The resource is a one-shot action, not managed state: Read only echoes the recorded result, Delete does nothing on the server, and every configurable attribute forces replacement. Change triggers to deliberately run the same repair once more.
 ---
@@ -17,9 +19,12 @@ Run one RustFS replication metadata repair.
 RustFS 1.1.0 or later is required. The operations are destructive: they rewrite replica metadata or tags on the replication target. `confirm` must repeat the safety target (`legacy_metadata` for the legacy operation, or the exact `bucket` for `replica_tags` and `replica_metadata`); a missing, empty or mismatched `confirm` fails validation and sends no request.
 
 Routes on RustFS 1.1.0:
-- `legacy_metadata` → `POST /rustfs/admin/v3/replication/legacy-metadata` with required query `bucket`, `key`, `arn` and `versionId` (from `version_id`). `evidence_json` is an optional operator-supplied `LegacyReplicaRepairEvidence` JSON object; when omitted the request carries no body (the legacy repair without audited evidence).
-- `replica_tags` → `POST /rustfs/admin/v3/replication/replica-tags/{bucket}` with required operator-supplied `ReplicaTagRepairRequest` JSON in `evidence_json`.
-- `replica_metadata` → `POST /rustfs/admin/v3/replication/replica-metadata/{bucket}` with required operator-supplied `LegacyReplicaRepairEvidence` JSON in `evidence_json`.
+
+`legacy_metadata` calls `POST /rustfs/admin/v3/replication/legacy-metadata` with required query `bucket`, `key`, `arn` and `versionId` (from `version_id`). `evidence_json` is an optional operator-supplied `LegacyReplicaRepairEvidence` JSON object; when omitted the request carries no body (the legacy repair without audited evidence).
+
+`replica_tags` calls `POST /rustfs/admin/v3/replication/replica-tags/{bucket}` with required operator-supplied `ReplicaTagRepairRequest` JSON in `evidence_json`.
+
+`replica_metadata` calls `POST /rustfs/admin/v3/replication/replica-metadata/{bucket}` with required operator-supplied `LegacyReplicaRepairEvidence` JSON in `evidence_json`.
 
 When `evidence_json` is sent the provider forwards the exact bytes, computes `x-rustfs-replication-evidence-sha256` from those bytes, and signs the request so the SigV4 SignedHeaders cover that digest header. The provider never fabricates evidence or signatures and never retries, polls or loops. `version_id` reports the target version returned in the `x-amz-version-id` response header for the signed replica routes.
 

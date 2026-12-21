@@ -40,6 +40,11 @@ const (
 	// ReplicationEvidenceSHA256Header is the header RustFS 1.1.0 requires on a
 	// repair request that carries a body. It must be covered by the SigV4
 	// SignedHeaders and equal the lowercase hex SHA-256 of the exact body.
+	//
+	// The route contract, legacy query fields, evidence JSON shapes and this
+	// digest header name were derived from upstream rustfs/rustfs tag 1.1.0
+	// admin handlers; they still need live 1.1.0 probe confirmation before
+	// being treated as frozen.
 	ReplicationEvidenceSHA256Header = "x-rustfs-replication-evidence-sha256"
 )
 

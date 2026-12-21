@@ -8,4 +8,8 @@ runs one confirmed replication metadata repair, forwarding the operator's
 `evidence_json` byte-for-byte with the signed evidence digest header. All five
 require RustFS 1.1.0 or later and fail with version-aware diagnostics on older
 servers. The action resources are one-shot: Read never repeats a mutation,
-Delete is a no-op, and the actions are not retried automatically.
+Delete is a no-op, and the actions are not retried automatically. The
+replication metadata repair route contract, query fields, evidence JSON shapes
+and `x-rustfs-replication-evidence-sha256` header were derived from upstream
+`rustfs/rustfs` tag 1.1.0 admin handlers and still need live 1.1.0 probe
+confirmation before being treated as frozen.
