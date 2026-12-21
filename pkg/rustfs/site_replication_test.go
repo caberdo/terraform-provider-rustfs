@@ -533,6 +533,63 @@ func TestRemovePeerV2DryRunFailureDoesNotExecuteOrFallBack(t *testing.T) {
 	}
 }
 
+func TestRemovePeerV2DryRunErrorStatusDoesNotExecute(t *testing.T) {
+	cases := []struct {
+		name       string
+		body       string
+		wantDetail string
+	}{
+		{
+			name: "failed status and errors",
+			body: `{"contractVersion":2,"operationId":"op-1","status":"failed","preflightToken":"tok-1",` +
+				`"errors":["plan rejected"]}`,
+			wantDetail: "plan rejected",
+		},
+		{
+			name: "planned status with errors",
+			body: `{"contractVersion":2,"operationId":"op-1","status":"planned","preflightToken":"tok-1",` +
+				`"errors":["dry-run warning failed"]}`,
+			wantDetail: "dry-run warning failed",
+		},
+		{
+			name:       "error status without errors",
+			body:       `{"contractVersion":2,"operationId":"op-1","status":"error","preflightToken":"tok-1"}`,
+			wantDetail: `status "error"`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests []siteRemoveRequest
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				recordSiteRemoveRequest(&requests, r)
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == siteReplicationRemoveV2CapabilitiesPath:
+					_, _ = io.WriteString(w, siteRemoveCapabilitiesReply)
+				case r.Method == http.MethodPut && r.URL.Path == siteReplicationRemoveV2Path:
+					if strings.Contains(requests[len(requests)-1].body, `"mode":"execute"`) {
+						t.Error("execute was sent after a failed dry-run")
+					}
+					_, _ = io.WriteString(w, tc.body)
+				default:
+					t.Errorf("unexpected request after failed dry-run: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}))
+			defer server.Close()
+
+			client := testSiteReplicationRemoveClient(server)
+			err := client.RemovePeer(context.Background(), []string{"peer"})
+			if err == nil || !strings.Contains(err.Error(), tc.wantDetail) {
+				t.Fatalf("RemovePeer error = %v, want detail %q", err, tc.wantDetail)
+			}
+			if len(requests) != 2 {
+				t.Errorf("requests = %d (%+v), want capabilities + dry-run only", len(requests), requests)
+			}
+		})
+	}
+}
+
 func TestRemovePeerV2DryRunMalformedDoesNotExecute(t *testing.T) {
 	var requests []siteRemoveRequest
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

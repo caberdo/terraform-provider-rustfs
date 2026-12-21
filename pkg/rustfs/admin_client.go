@@ -47,14 +47,21 @@ const (
 // signingScope is the SigV4 credential-scope service and region a request is
 // signed with. Admin requests keep the historical us-east-01/s3 scope; service
 // clients sign with their own service and region (default us-east-1).
+//
+// disableURIPathEscaping selects the S3-family single-pass canonical URI. AWS
+// SigV4 double-encodes the URI path for every service except S3; RustFS 1.1.0
+// verifies its s3vectors and s3tables gateways (and legacy Iceberg routes)
+// with the generic double-encoded rule, so those keep the default false.
 type signingScope struct {
-	service string
-	region  string
+	service                string
+	region                 string
+	disableURIPathEscaping bool
 }
 
 var adminSigningScope = signingScope{
 	service: adminSigningService,
 	region:  adminSigningRegion,
+	// Admin requests keep the historical signer options byte-for-byte.
 }
 
 type RustfsAdminConfig struct {
@@ -437,7 +444,9 @@ func (c *RustfsAdmin) signRequest(ctx context.Context, req *http.Request, conten
 		SecretAccessKey: c.accessSecret,
 		SessionToken:    c.sessionToken,
 	}
-	signer := v4.NewSigner()
+	signer := v4.NewSigner(func(options *v4.SignerOptions) {
+		options.DisableURIPathEscaping = scope.disableURIPathEscaping
+	})
 	return signer.SignHTTP(ctx, credentials, req, payloadHash, scope.service, scope.region, time.Now().UTC())
 }
 
@@ -451,13 +460,9 @@ func (c *RustfsAdmin) DoDirectRequest(ctx context.Context, request RequestData) 
 	return c.send(ctx, request, true)
 }
 
-// createDirectRequest builds a request against the host root instead of the
+// createRootRequest builds a request against the host root instead of the
 // admin API base, for the few routes that live outside it (metrics, health),
 // signed with the historical admin scope.
-func (c *RustfsAdmin) createDirectRequest(ctx context.Context, request RequestData) (*http.Request, error) {
-	return c.createRootRequest(ctx, request, adminSigningScope)
-}
-
 func (c *RustfsAdmin) createRootRequest(ctx context.Context, request RequestData, scope signingScope) (*http.Request, error) {
 	return c.newSignedRequest(ctx, c.rootURL+"/"+request.RelPath, request, scope)
 }

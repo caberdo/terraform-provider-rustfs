@@ -28,6 +28,8 @@ const (
 	ServiceS3Tables = "s3tables"
 	// ServiceS3 is the S3 signing service.
 	ServiceS3 = "s3"
+	// ServiceS3Express is the S3 Express signing service.
+	ServiceS3Express = "s3express"
 )
 
 // ServiceOption configures a ServiceClient returned by RustfsAdmin.ForService.
@@ -75,13 +77,23 @@ func (c RustfsAdmin) ForService(service string, opts ...ServiceOption) ServiceCl
 		region = DefaultServiceSigningRegion
 	}
 	admin := c
+	service = strings.TrimSpace(service)
 	return ServiceClient{
 		admin: &admin,
 		scope: signingScope{
-			service: strings.TrimSpace(service),
-			region:  region,
+			service:                service,
+			region:                 region,
+			disableURIPathEscaping: serviceUsesS3PathEscaping(service),
 		},
 	}
+}
+
+// serviceUsesS3PathEscaping reports whether a signing service uses S3's
+// single-pass canonical URI instead of the generic SigV4 double-encoding.
+// RustFS 1.1.0 verifies s3vectors and s3tables with the generic rule, so they
+// take the default (false).
+func serviceUsesS3PathEscaping(service string) bool {
+	return service == ServiceS3 || service == ServiceS3Express
 }
 
 // Service returns the SigV4 signing service the client signs with.

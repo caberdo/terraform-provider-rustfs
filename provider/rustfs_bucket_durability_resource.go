@@ -5,6 +5,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -88,7 +89,7 @@ func (r *BucketDurabilityResource) Create(ctx context.Context, req resource.Crea
 	if err := r.checkModeSupported(ctx, plan.Mode.ValueString()); err != nil {
 		resp.Diagnostics.AddError(
 			"Unsupported bucket durability mode",
-			"file-sync requires RustFS 1.1.0 or later: "+err.Error(),
+			durabilityModeVersionErrorDetail(err),
 		)
 		return
 	}
@@ -113,6 +114,21 @@ func (r *BucketDurabilityResource) checkModeSupported(ctx context.Context, mode 
 		return nil
 	}
 	return r.client.RustClient.CheckFeature(ctx, rustfs.FeatureBucketDurabilityFileSync)
+}
+
+// durabilityModeVersionErrorDetail formats the file-sync version gate without
+// repeating the minimum-version phrase carried by the underlying feature error.
+func durabilityModeVersionErrorDetail(err error) string {
+	const requires = "file-sync requires RustFS 1.1.0 or later"
+	var unsupported *rustfs.UnsupportedFeatureError
+	if errors.As(err, &unsupported) && unsupported.ServerVersion != "" {
+		route := unsupported.Route
+		if route == "" {
+			route = string(unsupported.Feature)
+		}
+		return fmt.Sprintf("%s (RustFS %s does not implement %s)", requires, unsupported.ServerVersion, route)
+	}
+	return requires + ": " + err.Error()
 }
 
 func (r *BucketDurabilityResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -152,7 +168,7 @@ func (r *BucketDurabilityResource) Update(ctx context.Context, req resource.Upda
 	if err := r.checkModeSupported(ctx, plan.Mode.ValueString()); err != nil {
 		resp.Diagnostics.AddError(
 			"Unsupported bucket durability mode",
-			"file-sync requires RustFS 1.1.0 or later: "+err.Error(),
+			durabilityModeVersionErrorDetail(err),
 		)
 		return
 	}

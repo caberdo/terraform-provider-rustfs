@@ -5,7 +5,11 @@ package rustfs_test
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/caberdo/terraform-provider-rustfs/pkg/rustfs"
 )
@@ -486,5 +491,363 @@ func TestServiceClientDo(t *testing.T) {
 	}
 	if resp != nil {
 		resp.Body.Close()
+	}
+}
+
+// awsEncodePathSegment percent-encodes every byte outside AWS's unreserved
+// set in the same way the generic SigV4 signer and RustFS's
+// UriPathCandidates::double_encoded canonicalise one path segment.
+func awsEncodePathSegment(segment string) string {
+	const hexDigits = "0123456789ABCDEF"
+	var encoded strings.Builder
+	for i := 0; i < len(segment); i++ {
+		c := segment[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~' {
+			encoded.WriteByte(c)
+			continue
+		}
+		encoded.WriteByte('%')
+		encoded.WriteByte(hexDigits[c>>4])
+		encoded.WriteByte(hexDigits[c&0x0f])
+	}
+	return encoded.String()
+}
+
+// awsCanonicalPath returns the canonical URI path for rawPath. SigV4
+// double-encodes the path for non-S3 services (s3vectors and s3tables verify
+// this rule); S3-family services sign the single-encoded wire spelling.
+func awsCanonicalPath(rawPath string, doubleEncode bool) string {
+	if !doubleEncode {
+		return rawPath
+	}
+	segments := strings.Split(rawPath, "/")
+	for i := range segments {
+		segments[i] = awsEncodePathSegment(segments[i])
+	}
+	return strings.Join(segments, "/")
+}
+
+func hmacSHA256(key []byte, data string) []byte {
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(data))
+	return mac.Sum(nil)
+}
+
+// verifyServiceClientSignature independently reconstructs the SigV4 canonical
+// request and expected signature for canonicalPath and compares it with the
+// Authorization header the client sent. It does not use the AWS signer.
+func verifyServiceClientSignature(r *http.Request, canonicalPath, secret, region, service string) error {
+	authorization := r.Header.Get("Authorization")
+	const prefix = "AWS4-HMAC-SHA256 "
+	if !strings.HasPrefix(authorization, prefix) {
+		return fmt.Errorf("Authorization header %q does not start with %q", authorization, prefix)
+	}
+	var credential, signedHeaders, signature string
+	for _, field := range strings.Split(strings.TrimPrefix(authorization, prefix), ", ") {
+		key, value, ok := strings.Cut(field, "=")
+		if !ok {
+			return fmt.Errorf("malformed Authorization field %q", field)
+		}
+		switch key {
+		case "Credential":
+			credential = value
+		case "SignedHeaders":
+			signedHeaders = value
+		case "Signature":
+			signature = value
+		}
+	}
+	credentialParts := strings.Split(credential, "/")
+	if len(credentialParts) != 5 {
+		return fmt.Errorf("Credential %q does not have five parts", credential)
+	}
+	date, scopeRegion, scopeService := credentialParts[1], credentialParts[2], credentialParts[3]
+	if scopeRegion != region || scopeService != service {
+		return fmt.Errorf("credential scope region/service = %s/%s, want %s/%s", scopeRegion, scopeService, region, service)
+	}
+	amzDate := r.Header.Get("X-Amz-Date")
+	if amzDate == "" {
+		return errors.New("request has no X-Amz-Date header")
+	}
+	payloadHash := r.Header.Get("X-Amz-Content-Sha256")
+	if payloadHash == "" {
+		return errors.New("request has no X-Amz-Content-Sha256 header")
+	}
+
+	var canonicalHeaders strings.Builder
+	for _, name := range strings.Split(signedHeaders, ";") {
+		var value string
+		switch name {
+		case "host":
+			value = r.Host
+		case "content-length":
+			value = strings.TrimSpace(r.Header.Get("Content-Length"))
+			if value == "" {
+				value = fmt.Sprintf("%d", r.ContentLength)
+			}
+		default:
+			values := r.Header.Values(name)
+			value = strings.Join(values, ",")
+		}
+		canonicalHeaders.WriteString(name)
+		canonicalHeaders.WriteByte(':')
+		canonicalHeaders.WriteString(strings.Join(strings.Fields(value), " "))
+		canonicalHeaders.WriteByte('\n')
+	}
+
+	canonicalRequest := r.Method + "\n" +
+		canonicalPath + "\n" +
+		"\n" +
+		canonicalHeaders.String() + "\n" +
+		signedHeaders + "\n" +
+		payloadHash
+	canonicalHash := sha256.Sum256([]byte(canonicalRequest))
+	scope := date + "/" + region + "/" + service + "/aws4_request"
+	stringToSign := "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + hex.EncodeToString(canonicalHash[:])
+
+	kDate := hmacSHA256([]byte("AWS4"+secret), date)
+	kRegion := hmacSHA256(kDate, region)
+	kService := hmacSHA256(kRegion, service)
+	kSigning := hmacSHA256(kService, "aws4_request")
+	expected := hex.EncodeToString(hmacSHA256(kSigning, stringToSign))
+	if signature != expected {
+		return fmt.Errorf("signature = %s, want %s (canonical path %q, canonical request:\n%s)",
+			signature, expected, canonicalPath, canonicalRequest)
+	}
+	return nil
+}
+
+// TestServiceClientSigV4CanonicalPathContract pins how ServiceClient signs
+// pre-escaped ARN/tag paths. RustFS 1.1.0 verifies s3vectors and s3tables with
+// the generic double-encoded canonical URI, while S3 itself signs the
+// single-encoded wire spelling.
+func TestServiceClientSigV4CanonicalPathContract(t *testing.T) {
+	const secret = "unit-test-secret-key"
+	cases := []struct {
+		name         string
+		service      string
+		region       string
+		options      []rustfs.ServiceOption
+		relPath      string
+		doubleEncode bool
+	}{
+		{
+			name:         "s3vectors double-encodes escaped tag ARN",
+			service:      rustfs.ServiceS3Vectors,
+			region:       "us-east-1",
+			relPath:      "tags/arn%3Aaws%3As3vectors%3Aus-east-1%3A%3Abucket%2Fmy-bucket",
+			doubleEncode: true,
+		},
+		{
+			name:         "s3tables double-encodes escaped ARN in configured region",
+			service:      rustfs.ServiceS3Tables,
+			region:       "eu-west-1",
+			options:      []rustfs.ServiceOption{rustfs.WithSigningRegion("eu-west-1")},
+			relPath:      "buckets/arn%3Aaws%3As3tables%3Aeu-west-1%3A123456789012%3Abucket%2Ftables-01",
+			doubleEncode: true,
+		},
+		{
+			name:         "s3 service signs single-encoded path",
+			service:      rustfs.ServiceS3,
+			region:       "us-east-1",
+			relPath:      "bucket/a%20b",
+			doubleEncode: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				wirePath := "/" + tc.relPath
+				if got := r.URL.EscapedPath(); got != wirePath {
+					t.Errorf("wire EscapedPath = %q, want %q", got, wirePath)
+				}
+				if got := r.RequestURI; got != wirePath {
+					t.Errorf("wire RequestURI = %q, want %q", got, wirePath)
+				}
+				if r.URL.RawQuery != "" {
+					t.Errorf("unexpected query %q", r.URL.RawQuery)
+				}
+				canonicalPath := awsCanonicalPath(wirePath, tc.doubleEncode)
+				if err := verifyServiceClientSignature(r, canonicalPath, secret, tc.region, tc.service); err != nil {
+					t.Errorf("sigv4 contract failed: %v", err)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(srv.Close)
+
+			admin := newServiceTestAdmin(t, endpointOf(srv), nil)
+			client := admin.ForService(tc.service, tc.options...)
+			if err := client.GetJSON(context.Background(), tc.relPath, nil, nil); err != nil {
+				t.Fatalf("GetJSON: %v", err)
+			}
+		})
+	}
+}
+
+func TestServiceClientReusesRetryPolicy(t *testing.T) {
+	t.Run("GET retries transient 500 through the admin retry policy", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(w, `<Error><Code>InternalError</Code><Message>retry me</Message></Error>`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		}))
+		t.Cleanup(srv.Close)
+
+		admin := newServiceTestAdmin(t, endpointOf(srv), func(c *rustfs.RustfsAdminConfig) {
+			c.RetryMaxAttempts = 2
+			c.RetryBaseDelay = time.Millisecond
+		})
+		client := admin.ForService(rustfs.ServiceS3Vectors)
+		var out struct {
+			OK bool `json:"ok"`
+		}
+		if err := client.GetJSON(context.Background(), "probe", nil, &out); err != nil {
+			t.Fatalf("GetJSON: %v", err)
+		}
+		if !out.OK || attempts.Load() != 2 {
+			t.Errorf("out.OK=%v attempts=%d, want true and 2", out.OK, attempts.Load())
+		}
+	})
+
+	mutations := []struct {
+		name string
+		call func(context.Context, rustfs.ServiceClient) error
+	}{
+		{
+			name: "POST",
+			call: func(ctx context.Context, client rustfs.ServiceClient) error {
+				return client.PostJSON(ctx, "CreateVectorBucket", nil, map[string]string{"name": "x"}, nil)
+			},
+		},
+		{
+			name: "PUT",
+			call: func(ctx context.Context, client rustfs.ServiceClient) error {
+				return client.PutJSON(ctx, "buckets/example", nil, map[string]string{"name": "x"}, nil)
+			},
+		},
+		{
+			name: "DELETE",
+			call: func(ctx context.Context, client rustfs.ServiceClient) error {
+				return client.DeleteJSON(ctx, "tags/example", nil, nil, nil)
+			},
+		},
+	}
+	for _, mutation := range mutations {
+		t.Run(mutation.name+" is not retried", func(t *testing.T) {
+			var attempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				attempts.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(w, `<Error><Code>InternalError</Code><Message>boom</Message></Error>`)
+			}))
+			t.Cleanup(srv.Close)
+
+			admin := newServiceTestAdmin(t, endpointOf(srv), func(c *rustfs.RustfsAdminConfig) {
+				c.RetryMaxAttempts = 4
+				c.RetryBaseDelay = time.Millisecond
+			})
+			err := mutation.call(context.Background(), admin.ForService(rustfs.ServiceS3Tables))
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			var apiErr *rustfs.APIError
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusInternalServerError {
+				t.Errorf("expected 500 APIError, got %v", err)
+			}
+			if attempts.Load() != 1 {
+				t.Errorf("attempts = %d, want 1 (mutation must not retry)", attempts.Load())
+			}
+		})
+	}
+}
+
+func TestServiceClientAPIErrorParsingAcrossHelpers(t *testing.T) {
+	cases := []struct {
+		name        string
+		status      int
+		body        string
+		wantCode    string
+		wantMessage string
+		call        func(context.Context, rustfs.ServiceClient) error
+	}{
+		{
+			name:        "GetJSON JSON error",
+			status:      http.StatusConflict,
+			body:        `{"code":"ConflictException","message":"already exists"}`,
+			wantCode:    "ConflictException",
+			wantMessage: "already exists",
+			call: func(ctx context.Context, client rustfs.ServiceClient) error {
+				return client.GetJSON(ctx, "GetVectorBucket", nil, nil)
+			},
+		},
+		{
+			name:        "PostJSON XML error",
+			status:      http.StatusBadRequest,
+			body:        `<Error><Code>InvalidRequest</Code><Message>bad input</Message></Error>`,
+			wantCode:    "InvalidRequest",
+			wantMessage: "bad input",
+			call: func(ctx context.Context, client rustfs.ServiceClient) error {
+				return client.PostJSON(ctx, "CreateVectorBucket", nil, map[string]string{"name": "x"}, nil)
+			},
+		},
+		{
+			name:        "PutJSON JSON error",
+			status:      http.StatusForbidden,
+			body:        `{"code":"AccessDeniedException","message":"denied"}`,
+			wantCode:    "AccessDeniedException",
+			wantMessage: "denied",
+			call: func(ctx context.Context, client rustfs.ServiceClient) error {
+				return client.PutJSON(ctx, "buckets/example", nil, map[string]string{"name": "x"}, nil)
+			},
+		},
+		{
+			name:        "DeleteJSON XML error",
+			status:      http.StatusNotFound,
+			body:        `<Error><Code>NotFoundException</Code><Message>missing</Message></Error>`,
+			wantCode:    "NotFoundException",
+			wantMessage: "missing",
+			call: func(ctx context.Context, client rustfs.ServiceClient) error {
+				return client.DeleteJSON(ctx, "tags/example", nil, nil, nil)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			t.Cleanup(srv.Close)
+
+			admin := newServiceTestAdmin(t, endpointOf(srv), func(c *rustfs.RustfsAdminConfig) {
+				c.RetryMaxAttempts = 1
+			})
+			err := tc.call(context.Background(), admin.ForService(rustfs.ServiceS3Vectors))
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			var apiErr *rustfs.APIError
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("expected *APIError, got %T: %v", err, err)
+			}
+			if apiErr.StatusCode != tc.status || apiErr.Code != tc.wantCode || apiErr.Message != tc.wantMessage {
+				t.Errorf("APIError = %+v, want status %d code %q message %q", apiErr, tc.status, tc.wantCode, tc.wantMessage)
+			}
+			if apiErr.Raw != tc.body || err.Error() != tc.body {
+				t.Errorf("raw payload = %q / %q, want %q", apiErr.Raw, err.Error(), tc.body)
+			}
+			if !rustfs.IsAPIErrorCode(err, tc.wantCode) {
+				t.Errorf("IsAPIErrorCode(%q) = false", tc.wantCode)
+			}
+		})
 	}
 }

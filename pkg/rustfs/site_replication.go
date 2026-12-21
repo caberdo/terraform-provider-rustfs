@@ -196,6 +196,9 @@ func (c *RustfsAdmin) RemovePeer(ctx context.Context, names []string) error {
 	if err != nil {
 		return err
 	}
+	if err := siteReplicationRemoveV2DryRunError(dryRun); err != nil {
+		return err
+	}
 	if dryRun.OperationID == "" || dryRun.PreflightToken == "" {
 		return errors.New("site replication remove-v2 dry-run did not return an operationId and preflightToken")
 	}
@@ -237,6 +240,26 @@ func (c *RustfsAdmin) siteReplicationRemoveV2Capabilities(ctx context.Context) (
 		return SiteReplicationRemoveV2Capabilities{}, fmt.Errorf("decode site replication remove-v2 capabilities: %w", err)
 	}
 	return capabilities, nil
+}
+
+// siteReplicationRemoveV2DryRunError reports a dry-run that did not produce a
+// usable removal plan. The dry-run route answers 200 with a status document
+// even when it cannot plan the removal, so its status and errors must be
+// inspected before execute is sent.
+func siteReplicationRemoveV2DryRunError(status SiteReplicationRemoveV2Status) error {
+	if len(status.Errors) > 0 {
+		return fmt.Errorf(
+			"site replication remove-v2 dry-run failed: status %q: %s",
+			status.Status, strings.Join(status.Errors, "; "),
+		)
+	}
+	if strings.EqualFold(status.Status, "planned") || strings.EqualFold(status.Status, "success") {
+		return nil
+	}
+	return fmt.Errorf(
+		"site replication remove-v2 dry-run did not plan the removal: status %q",
+		status.Status,
+	)
 }
 
 func (c *RustfsAdmin) siteReplicationRemoveV2(ctx context.Context, request SiteReplicationRemoveV2Request) (SiteReplicationRemoveV2Status, error) {

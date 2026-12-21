@@ -5,10 +5,12 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
 
+	"github.com/caberdo/terraform-provider-rustfs/pkg/rustfs"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -44,6 +46,41 @@ func TestBucketDurabilityResourceMetadata(t *testing.T) {
 	r.Metadata(context.Background(), resource.MetadataRequest{ProviderTypeName: "rustfs"}, resp)
 	if resp.TypeName != "rustfs_bucket_durability" {
 		t.Errorf("expected rustfs_bucket_durability, got %s", resp.TypeName)
+	}
+}
+
+func TestDurabilityModeVersionErrorDetail(t *testing.T) {
+	unsupported := &rustfs.UnsupportedFeatureError{
+		Feature:       rustfs.FeatureBucketDurabilityFileSync,
+		Route:         "PUT /rustfs/admin/v3/bucket-durability/{bucket}",
+		ServerVersion: "1.0.7",
+		MinVersion:    &rustfs.Version{Major: 1, Minor: 1, Patch: 0, Raw: "1.1.0"},
+	}
+	detail := durabilityModeVersionErrorDetail(unsupported)
+	if got := strings.Count(detail, "RustFS 1.1.0 or later"); got != 1 {
+		t.Errorf("detail %q repeats the minimum-version phrase %d times, want 1", detail, got)
+	}
+	for _, want := range []string{
+		"file-sync requires RustFS 1.1.0 or later",
+		"RustFS 1.0.7",
+		"PUT /rustfs/admin/v3/bucket-durability/{bucket}",
+	} {
+		if !strings.Contains(detail, want) {
+			t.Errorf("detail %q does not contain %q", detail, want)
+		}
+	}
+
+	withoutRoute := &rustfs.UnsupportedFeatureError{
+		Feature:       rustfs.FeatureBucketDurabilityFileSync,
+		ServerVersion: "1.0.7",
+	}
+	if detail := durabilityModeVersionErrorDetail(withoutRoute); !strings.Contains(detail, string(rustfs.FeatureBucketDurabilityFileSync)) {
+		t.Errorf("detail without a route = %q, want the feature name", detail)
+	}
+
+	generic := durabilityModeVersionErrorDetail(errors.New("boom"))
+	if !strings.Contains(generic, "file-sync requires RustFS 1.1.0 or later") || !strings.Contains(generic, "boom") {
+		t.Errorf("generic detail = %q", generic)
 	}
 }
 
