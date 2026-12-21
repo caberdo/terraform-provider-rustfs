@@ -21,7 +21,7 @@ func isolateAcceptanceServerVersionCache(t *testing.T) {
 	t.Cleanup(resetAcceptanceServerVersionCache)
 }
 
-func TestAcceptanceServerVersionSkipReason(t *testing.T) {
+func TestServerVersionSkipReason(t *testing.T) {
 	want := rustfs.Version{Major: 1, Minor: 1, Patch: 0}
 	cases := []struct {
 		name       string
@@ -92,7 +92,7 @@ func TestAcceptanceServerVersionSkipReason(t *testing.T) {
 	}
 }
 
-func TestAcceptanceServerVersionHelperCachesVersion(t *testing.T) {
+func TestServerVersionHelperCachesVersion(t *testing.T) {
 	isolateAcceptanceServerVersionCache(t)
 
 	var healthChecks atomic.Int32
@@ -127,7 +127,7 @@ func TestAcceptanceServerVersionHelperCachesVersion(t *testing.T) {
 	}
 }
 
-func TestCachedAcceptanceServerVersionRetriesFailedReadAndCachesParseError(t *testing.T) {
+func TestCachedServerVersionRetriesFailedReadAndCachesParseError(t *testing.T) {
 	t.Run("failed read is not cached", func(t *testing.T) {
 		isolateAcceptanceServerVersionCache(t)
 
