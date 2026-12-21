@@ -49,8 +49,9 @@ func (d *S3TableBucketDataSource) Schema(_ context.Context, _ datasource.SchemaR
 			"The lookup lists table buckets with `prefix = name`, requires an exact name match, and then " +
 			"reads the bucket by its ARN. A missing or ambiguous name fails the read with a diagnostic " +
 			"rather than returning an empty result.\n\n" +
-			"Requires RustFS 1.1.0 or later. The `s3tables` client signs for region `us-east-1` by default; " +
-			"the table bucket ARN region and the signing region must match.",
+			"Requires RustFS 1.1.0 or later. The `s3tables` client signs for the region selected from " +
+			"`RUSTFS_REGION` (first comma-separated entry, trimmed; default `us-east-1`), and the table " +
+			"bucket ARN region must match.",
 		Attributes: map[string]schema.Attribute{
 			"name": schema.StringAttribute{
 				Required:    true,
@@ -98,7 +99,14 @@ func (d *S3TableBucketDataSource) Read(ctx context.Context, req datasource.ReadR
 	}
 
 	name := config.Name.ValueString()
-	tables := d.client.RustClient.S3Tables()
+	tables, err := newS3TablesClient(d.client)
+	if err != nil {
+		resp.Diagnostics.AddError(
+			"Error looking up S3 table bucket",
+			"Could not select the s3tables signing region: "+err.Error(),
+		)
+		return
+	}
 	listed, err := listAllS3TableBuckets(ctx, tables, rustfs.TableBucketListOptions{Prefix: name})
 	if err != nil {
 		resp.Diagnostics.AddError(

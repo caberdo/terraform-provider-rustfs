@@ -58,7 +58,8 @@ func (d *S3TableBucketsDataSource) Schema(_ context.Context, _ datasource.Schema
 			"`continuationToken` until the server reports no further page, and signs with the `s3tables` service.\n\n" +
 			"This lists control-plane table buckets created by `rustfs_s3_table_bucket`; it is unrelated to " +
 			"`rustfs_table_bucket`, which toggles the Iceberg REST catalog on an ordinary S3 bucket.\n\n" +
-			"Requires RustFS 1.1.0 or later. The `s3tables` client signs for region `us-east-1` by default.",
+			"Requires RustFS 1.1.0 or later. The `s3tables` client signs for the region selected from " +
+			"`RUSTFS_REGION` (first comma-separated entry, trimmed; default `us-east-1`).",
 		Attributes: map[string]schema.Attribute{
 			"table_buckets": schema.ListNestedAttribute{
 				Computed:    true,
@@ -110,7 +111,15 @@ func (d *S3TableBucketsDataSource) Read(ctx context.Context, req datasource.Read
 		return
 	}
 
-	buckets, err := listAllS3TableBuckets(ctx, d.client.RustClient.S3Tables(), rustfs.TableBucketListOptions{
+	tables, err := newS3TablesClient(d.client)
+	if err != nil {
+		resp.Diagnostics.AddError(
+			"Error listing S3 table buckets",
+			"Could not select the s3tables signing region: "+err.Error(),
+		)
+		return
+	}
+	buckets, err := listAllS3TableBuckets(ctx, tables, rustfs.TableBucketListOptions{
 		Type: rustfs.TableBucketTypeCustomer,
 	})
 	if err != nil {

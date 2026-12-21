@@ -4,7 +4,7 @@ subcategory: ""
 description: |-
   Look up one S3 Tables table bucket by exact name through the RustFS 1.1.0 S3 Tables control plane (GET /buckets, then GET /buckets/{percent-encoded arn}), signed with the s3tables service.
   This reads the control-plane table bucket created by rustfs_s3_table_bucket; it is not rustfs_table_bucket, which toggles the Iceberg REST catalog on an ordinary S3 bucket. The lookup lists table buckets with prefix = name, requires an exact name match, and then reads the bucket by its ARN. A missing or ambiguous name fails the read with a diagnostic rather than returning an empty result.
-  Requires RustFS 1.1.0 or later. The s3tables client signs for region us-east-1 by default; the table bucket ARN region and the signing region must match.
+  Requires RustFS 1.1.0 or later. The s3tables client signs for the region selected from RUSTFS_REGION (first comma-separated entry, trimmed; default us-east-1), and the table bucket ARN region must match.
 ---
 
 # rustfs_s3_table_bucket Data Source
@@ -13,7 +13,7 @@ Look up one S3 Tables table bucket by exact `name` through the RustFS 1.1.0 S3 T
 
 This reads the control-plane table bucket created by `rustfs_s3_table_bucket`; it is not `rustfs_table_bucket`, which toggles the Iceberg REST catalog on an ordinary S3 bucket. The lookup lists table buckets with `prefix = name`, requires an exact name match, and then reads the bucket by its ARN. A missing or ambiguous name fails the read with a diagnostic rather than returning an empty result.
 
-Requires RustFS 1.1.0 or later. The `s3tables` client signs for region `us-east-1` by default; the table bucket ARN region and the signing region must match.
+Requires RustFS 1.1.0 or later. The `s3tables` client signs for the region selected from `RUSTFS_REGION` (first comma-separated entry, trimmed; default `us-east-1`), and the table bucket ARN region must match.
 
 ## Example Usage
 

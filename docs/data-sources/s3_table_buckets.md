@@ -4,7 +4,7 @@ subcategory: ""
 description: |-
   List every customer-owned S3 Tables table bucket the RustFS 1.1.0 S3 Tables control plane reports (GET /buckets?type=customer), sorted by name. The data source follows continuationToken until the server reports no further page, and signs with the s3tables service.
   This lists control-plane table buckets created by rustfs_s3_table_bucket; it is unrelated to rustfs_table_bucket, which toggles the Iceberg REST catalog on an ordinary S3 bucket.
-  Requires RustFS 1.1.0 or later. The s3tables client signs for region us-east-1 by default.
+  Requires RustFS 1.1.0 or later. The s3tables client signs for the region selected from RUSTFS_REGION (first comma-separated entry, trimmed; default us-east-1).
 ---
 
 # rustfs_s3_table_buckets Data Source
@@ -13,7 +13,7 @@ List every customer-owned S3 Tables table bucket the RustFS 1.1.0 S3 Tables cont
 
 This lists control-plane table buckets created by `rustfs_s3_table_bucket`; it is unrelated to `rustfs_table_bucket`, which toggles the Iceberg REST catalog on an ordinary S3 bucket.
 
-Requires RustFS 1.1.0 or later. The `s3tables` client signs for region `us-east-1` by default.
+Requires RustFS 1.1.0 or later. The `s3tables` client signs for the region selected from `RUSTFS_REGION` (first comma-separated entry, trimmed; default `us-east-1`).
 
 ## Example Usage
 

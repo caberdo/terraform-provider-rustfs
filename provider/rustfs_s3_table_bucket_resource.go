@@ -6,10 +6,8 @@ package provider
 import (
 	"context"
 	"fmt"
-	"regexp"
 
 	"github.com/caberdo/terraform-provider-rustfs/pkg/rustfs"
-	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -61,10 +59,11 @@ func (r *S3TableBucketResource) Schema(_ context.Context, _ resource.SchemaReque
 			"other's object, and this resource does not create or delete an S3 bucket.\n\n" +
 			"### Requirements\n\n" +
 			"Requires RustFS 1.1.0 or later; older servers fail with a version-aware diagnostic before " +
-			"any request. The gateway signs with service `s3tables` and region `us-east-1` by default " +
-			"(never the admin API's `us-east-01`). RustFS rejects a credential scope region that differs " +
-			"from the server's `RUSTFS_REGION`, and the table bucket ARN region must match: the provider " +
-			"checks the ARN region before sending a request and reports a clear region-mismatch diagnostic.\n\n" +
+			"any request. The gateway signs with service `s3tables` and the region selected from " +
+			"`RUSTFS_REGION` (the first comma-separated entry, trimmed; default `us-east-1`; never the " +
+			"admin API's `us-east-01`). RustFS rejects a credential scope region that differs from the " +
+			"server's `RUSTFS_REGION`, and the table bucket ARN region must match: the provider checks " +
+			"the ARN region before sending a request and reports a clear region-mismatch diagnostic.\n\n" +
 			"`name` is create-only (`RequiresReplace`). RustFS 1.1.0 accepts only `name` when creating a " +
 			"table bucket (no encryption configuration) and returns only the ARN, so the provider follows " +
 			"the create with a read; if that read fails, the apply fails and reports the ARN left on the server.\n\n" +
@@ -81,11 +80,7 @@ func (r *S3TableBucketResource) Schema(_ context.Context, _ resource.SchemaReque
 					"ending with a letter or digit. `rustfs` and names starting with `rustfs-v-` are reserved. " +
 					"Changing the name creates a new table bucket.",
 				Validators: []validator.String{
-					stringvalidator.LengthBetween(3, 63),
-					stringvalidator.RegexMatches(
-						regexp.MustCompile(`^[a-z0-9][a-z0-9-]*[a-z0-9]$`),
-						"must contain only lowercase letters, digits and hyphens, and must start and end with a letter or digit",
-					),
+					s3TableBucketNameValidator{},
 				},
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
@@ -131,7 +126,14 @@ func (r *S3TableBucketResource) Create(ctx context.Context, req resource.CreateR
 	}
 
 	name := plan.Name.ValueString()
-	tables := r.client.RustClient.S3Tables()
+	tables, err := newS3TablesClient(r.client)
+	if err != nil {
+		resp.Diagnostics.AddError(
+			"Error creating S3 table bucket",
+			"Could not select the s3tables signing region: "+err.Error(),
+		)
+		return
+	}
 	arn, err := tables.CreateTableBucket(ctx, name)
 	if err != nil {
 		resp.Diagnostics.AddError(
@@ -173,7 +175,15 @@ func (r *S3TableBucketResource) Read(ctx context.Context, req resource.ReadReque
 		return
 	}
 
-	summary, err := r.client.RustClient.S3Tables().GetTableBucket(ctx, arn)
+	tables, err := newS3TablesClient(r.client)
+	if err != nil {
+		resp.Diagnostics.AddError(
+			"Error reading S3 table bucket",
+			"Could not select the s3tables signing region: "+err.Error(),
+		)
+		return
+	}
+	summary, err := tables.GetTableBucket(ctx, arn)
 	if err != nil {
 		if rustfs.IsS3TableBucketNotFound(err) {
 			tflog.Trace(ctx, "S3 table bucket no longer exists", map[string]any{"arn": arn})
@@ -214,7 +224,15 @@ func (r *S3TableBucketResource) Delete(ctx context.Context, req resource.DeleteR
 	if arn == "" {
 		return
 	}
-	if err := r.client.RustClient.S3Tables().DeleteTableBucket(ctx, arn); err != nil {
+	tables, err := newS3TablesClient(r.client)
+	if err != nil {
+		resp.Diagnostics.AddError(
+			"Error deleting S3 table bucket",
+			"Could not select the s3tables signing region: "+err.Error(),
+		)
+		return
+	}
+	if err := tables.DeleteTableBucket(ctx, arn); err != nil {
 		if rustfs.IsS3TableBucketNotFound(err) {
 			tflog.Trace(ctx, "S3 table bucket already gone", map[string]any{"arn": arn})
 			return
@@ -230,7 +248,14 @@ func (r *S3TableBucketResource) Delete(ctx context.Context, req resource.DeleteR
 }
 
 func (r *S3TableBucketResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	tables := r.client.RustClient.S3Tables()
+	tables, err := newS3TablesClient(r.client)
+	if err != nil {
+		resp.Diagnostics.AddError(
+			"Invalid RUSTFS_REGION",
+			"Could not select the s3tables signing region: "+err.Error(),
+		)
+		return
+	}
 	parsed, err := rustfs.ParseTableBucketARNForRegion(req.ID, tables.SigningRegion())
 	if err != nil {
 		resp.Diagnostics.AddError(
@@ -244,6 +269,29 @@ func (r *S3TableBucketResource) ImportState(ctx context.Context, req resource.Im
 
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("arn"), req.ID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("name"), parsed.Name)...)
+}
+
+// s3TableBucketNameValidator delegates the name rules to the client package so
+// planning rejects the same invalid and reserved names the server enforces:
+// 3 to 63 lowercase letters, digits or hyphens, alphanumeric start/end, and
+// neither "rustfs" nor a "rustfs-v-" name.
+type s3TableBucketNameValidator struct{}
+
+func (s3TableBucketNameValidator) Description(context.Context) string {
+	return "must be a valid S3 table bucket name"
+}
+
+func (s3TableBucketNameValidator) MarkdownDescription(ctx context.Context) string {
+	return s3TableBucketNameValidator{}.Description(ctx)
+}
+
+func (s3TableBucketNameValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if err := rustfs.ValidateTableBucketName(req.ConfigValue.ValueString()); err != nil {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid S3 table bucket name", err.Error())
+	}
 }
 
 // applyS3TableBucket copies the server summary into the model. Empty optional

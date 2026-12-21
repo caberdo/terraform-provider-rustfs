@@ -12,6 +12,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
@@ -50,6 +51,35 @@ func TestS3TableBucketResourceSchema(t *testing.T) {
 	}
 	if !hasRequiresReplace(name.PlanModifiers) {
 		t.Error("name must carry RequiresReplace")
+	}
+	if len(name.Validators) == 0 {
+		t.Fatal("name must carry the plan-time table bucket name validator")
+	}
+	rejected := func(value string) bool {
+		var resp validator.StringResponse
+		for _, v := range name.Validators {
+			v.ValidateString(context.Background(), validator.StringRequest{
+				Path:        path.Root("name"),
+				ConfigValue: types.StringValue(value),
+			}, &resp)
+		}
+		return resp.Diagnostics.HasError()
+	}
+	for _, invalid := range []string{
+		"rustfs",
+		"rustfs-v-reserved",
+		"ab",
+		strings.Repeat("a", 64),
+		"Bad_Name",
+		"my-table-",
+		"-my-table",
+	} {
+		if !rejected(invalid) {
+			t.Errorf("name validator accepted invalid name %q", invalid)
+		}
+	}
+	if rejected("my-table") {
+		t.Error("name validator rejected valid name my-table")
 	}
 	for _, computed := range []string{"arn", "created_at", "owner_account_id"} {
 		attr, ok := sch.Attributes[computed].(schema.StringAttribute)

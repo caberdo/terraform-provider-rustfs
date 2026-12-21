@@ -142,10 +142,16 @@ func TestParseTableBucketARN(t *testing.T) {
 		t.Errorf("parsed = %+v", parsed)
 	}
 
-	// An empty account segment is tolerated so an ARN shape the server might
-	// return is not rejected by the provider first.
-	if _, err := rustfs.ParseTableBucketARN("arn:aws:s3tables:us-east-1::bucket/my-table"); err != nil {
-		t.Errorf("empty account segment should parse: %v", err)
+	for _, partition := range []string{"aws", "aws-cn", "aws-us-gov"} {
+		raw := "arn:" + partition + ":s3tables:us-east-1:123456789012:bucket/my-table"
+		parsed, err := rustfs.ParseTableBucketARN(raw)
+		if err != nil {
+			t.Errorf("ParseTableBucketARN(%q): %v", raw, err)
+			continue
+		}
+		if parsed.Partition != partition {
+			t.Errorf("partition = %q, want %q", parsed.Partition, partition)
+		}
 	}
 
 	invalid := []struct {
@@ -157,8 +163,14 @@ func TestParseTableBucketARN(t *testing.T) {
 		{raw: "arn:aws:s3tables:us-east-1:123:table/my-table", want: "bucket/<name>"},
 		{raw: "arn:aws:s3tables:us-east-1:123:bucket/a/b", want: "bucket/<name>"},
 		{raw: "arn::s3tables:us-east-1:123:bucket/my-table", want: "missing partition"},
+		{raw: "arn:gcp:s3tables:us-east-1:123:bucket/my-table", want: "invalid partition"},
+		{raw: "arn:awss:s3tables:us-east-1:123:bucket/my-table", want: "invalid partition"},
+		{raw: "arn:aws-:s3tables:us-east-1:123:bucket/my-table", want: "invalid partition"},
 		{raw: "arn:aws:s3:us-east-1:123:bucket/my-table", want: `service must be "s3tables"`},
 		{raw: "arn:aws:s3tables::123:bucket/my-table", want: "missing region"},
+		{raw: "arn:aws:s3tables:us-east-1::bucket/my-table", want: "only digits"},
+		{raw: "arn:aws:s3tables:us-east-1:abc:bucket/my-table", want: "only digits"},
+		{raw: "arn:aws:s3tables:us-east-1:12x:bucket/my-table", want: "only digits"},
 		{raw: "arn:aws:s3tables:us-east-1:123:bucket/AB", want: "invalid table bucket ARN"},
 	}
 	for _, tc := range invalid {
@@ -293,9 +305,9 @@ func TestS3TablesClientCreateTableBucketErrors(t *testing.T) {
 		wantCode   string
 		wantDetail string
 	}{
-		{name: "conflict", status: http.StatusConflict, body: `{"__type":"ConflictException","message":"table bucket already exists"}`, wantCode: "", wantDetail: "table bucket already exists"},
-		{name: "bad request", status: http.StatusBadRequest, body: `{"__type":"BadRequestException","message":"invalid table bucket name"}`, wantDetail: "invalid table bucket name"},
-		{name: "access denied", status: http.StatusForbidden, body: `{"__type":"AccessDeniedException","message":"not authorized"}`, wantDetail: "not authorized"},
+		{name: "conflict", status: http.StatusConflict, body: `{"__type":"com.amazonaws.s3tables#ConflictException","message":"table bucket already exists"}`, wantCode: "ConflictException", wantDetail: "table bucket already exists"},
+		{name: "bad request", status: http.StatusBadRequest, body: `{"__type":"BadRequestException","message":"invalid table bucket name"}`, wantCode: "BadRequestException", wantDetail: "invalid table bucket name"},
+		{name: "access denied", status: http.StatusForbidden, body: `{"__type":"AccessDeniedException","message":"not authorized"}`, wantCode: "AccessDeniedException", wantDetail: "not authorized"},
 		{name: "empty arn", status: http.StatusOK, body: `{"arn":""}`, wantDetail: "returned no ARN"},
 		{name: "invalid arn", status: http.StatusOK, body: `{"arn":"not-an-arn"}`, wantDetail: "invalid table bucket ARN"},
 	}
@@ -308,11 +320,12 @@ func TestS3TablesClientCreateTableBucketErrors(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.wantDetail) {
 				t.Fatalf("CreateTableBucket error = %v, want containing %q", err, tc.wantDetail)
 			}
-			if tc.name == "conflict" {
-				var apiErr *rustfs.APIError
-				if !errors.As(err, &apiErr) || apiErr.Code != "ConflictException" {
-					t.Errorf("error = %v, want structured ConflictException APIError", err)
-				}
+			if tc.wantCode == "" {
+				return
+			}
+			var apiErr *rustfs.APIError
+			if !errors.As(err, &apiErr) || apiErr.Code != tc.wantCode {
+				t.Errorf("error = %v, want structured %s APIError", err, tc.wantCode)
 			}
 		})
 	}
@@ -454,6 +467,10 @@ func TestS3TablesClientGetTableBucketErrors(t *testing.T) {
 		if !rustfs.IsAPIErrorCode(err, "ConflictException") || !strings.Contains(err.Error(), "bucket is in use") {
 			t.Errorf("error = %v, want ConflictException preserved", err)
 		}
+		var apiErr *rustfs.APIError
+		if !errors.As(err, &apiErr) || apiErr.Code != "ConflictException" || apiErr.StatusCode != http.StatusConflict {
+			t.Errorf("APIError = %+v, want 409 ConflictException", apiErr)
+		}
 	})
 
 	t.Run("bare 404 becomes unsupported feature", func(t *testing.T) {
@@ -528,6 +545,10 @@ func TestS3TablesClientListTableBuckets(t *testing.T) {
 	})
 	if _, err := adminErr.S3Tables().ListTableBuckets(context.Background(), rustfs.TableBucketListOptions{}); !rustfs.IsAPIErrorCode(err, "AccessDeniedException") {
 		t.Errorf("list error = %v, want AccessDeniedException preserved", err)
+		var apiErr *rustfs.APIError
+		if !errors.As(err, &apiErr) || apiErr.Code != "AccessDeniedException" || apiErr.StatusCode != http.StatusForbidden {
+			t.Errorf("APIError = %+v, want 403 AccessDeniedException", apiErr)
+		}
 	}
 }
 
@@ -575,6 +596,10 @@ func TestS3TablesClientDeleteTableBucket(t *testing.T) {
 		if !rustfs.IsS3TableBucketNotFound(err) {
 			t.Fatalf("error = %v, want NotFoundException preserved", err)
 		}
+		var apiErr *rustfs.APIError
+		if !errors.As(err, &apiErr) || apiErr.Code != "NotFoundException" || apiErr.StatusCode != http.StatusNotFound {
+			t.Errorf("APIError = %+v, want 404 NotFoundException", apiErr)
+		}
 	})
 
 	t.Run("conflict is preserved", func(t *testing.T) {
@@ -584,6 +609,10 @@ func TestS3TablesClientDeleteTableBucket(t *testing.T) {
 		err := admin.S3Tables().DeleteTableBucket(context.Background(), testTableBucketARN)
 		if !rustfs.IsAPIErrorCode(err, "ConflictException") || !strings.Contains(err.Error(), "table bucket not empty") {
 			t.Errorf("error = %v, want ConflictException preserved", err)
+		}
+		var apiErr *rustfs.APIError
+		if !errors.As(err, &apiErr) || apiErr.Code != "ConflictException" || apiErr.StatusCode != http.StatusConflict {
+			t.Errorf("APIError = %+v, want 409 ConflictException", apiErr)
 		}
 	})
 }

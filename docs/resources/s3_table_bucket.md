@@ -6,7 +6,7 @@ description: |-
   Distinct from rustfs_table_bucket
   This resource creates and deletes a table bucket in the S3 Tables control plane. It is not an alias of rustfs_table_bucket: that resource toggles the built-in Iceberg REST catalog switch on an existing ordinary S3 bucket through /iceberg/v1/buckets/{bucket}. The two resources are independent; neither creates the other's object, and this resource does not create or delete an S3 bucket.
   Requirements
-  Requires RustFS 1.1.0 or later; older servers fail with a version-aware diagnostic before any request. The gateway signs with service s3tables and region us-east-1 by default (never the admin API's us-east-01). RustFS rejects a credential scope region that differs from the server's RUSTFS_REGION, and the table bucket ARN region must match: the provider checks the ARN region before sending a request and reports a clear region-mismatch diagnostic.
+  Requires RustFS 1.1.0 or later; older servers fail with a version-aware diagnostic before any request. The gateway signs with service s3tables and the region selected from RUSTFS_REGION (the first comma-separated entry, trimmed; default us-east-1; never the admin API's us-east-01). RustFS rejects a credential scope region that differs from the server's RUSTFS_REGION, and the table bucket ARN region must match: the provider checks the ARN region before sending a request and reports a clear region-mismatch diagnostic.
   name is create-only (RequiresReplace). RustFS 1.1.0 accepts only name when creating a table bucket (no encryption configuration) and returns only the ARN, so the provider follows the create with a read; if that read fails, the apply fails and reports the ARN left on the server.
   Addressing and import
   The control plane addresses table buckets by percent-encoded ARN (arn:aws:s3tables:<region>:<account>:bucket/<name>), so state stores arn and Read/Delete use it. Import takes the table bucket ARN only; bare bucket names are rejected with a diagnostic because the route does not accept them. Destroy deletes the table bucket; a missing bucket (NotFoundException) is treated as already gone.
@@ -22,7 +22,7 @@ This resource creates and deletes a **table bucket** in the S3 Tables control pl
 
 ### Requirements
 
-Requires RustFS 1.1.0 or later; older servers fail with a version-aware diagnostic before any request. The gateway signs with service `s3tables` and region `us-east-1` by default (never the admin API's `us-east-01`). RustFS rejects a credential scope region that differs from the server's `RUSTFS_REGION`, and the table bucket ARN region must match: the provider checks the ARN region before sending a request and reports a clear region-mismatch diagnostic.
+Requires RustFS 1.1.0 or later; older servers fail with a version-aware diagnostic before any request. The gateway signs with service `s3tables` and the region selected from `RUSTFS_REGION` (the first comma-separated entry, trimmed; default `us-east-1`; never the admin API's `us-east-01`). RustFS rejects a credential scope region that differs from the server's `RUSTFS_REGION`, and the table bucket ARN region must match: the provider checks the ARN region before sending a request and reports a clear region-mismatch diagnostic.
 
 `name` is create-only (`RequiresReplace`). RustFS 1.1.0 accepts only `name` when creating a table bucket (no encryption configuration) and returns only the ARN, so the provider follows the create with a read; if that read fails, the apply fails and reports the ARN left on the server.
 

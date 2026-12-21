@@ -22,6 +22,7 @@ func TestAccS3TableBucket_basic(t *testing.T) {
 	testAccSkipUnlessServerVersion(t, rustfs.Version{Major: 1, Minor: 1, Patch: 0})
 
 	name := fmt.Sprintf("tf-acc-s3-table-%d", acctest.RandInt())
+	otherName := fmt.Sprintf("tf-acc-s3-table-b-%d", acctest.RandInt())
 	resourceName := "rustfs_s3_table_bucket.test"
 	singleDataSource := "data.rustfs_s3_table_bucket.test"
 	listDataSource := "data.rustfs_s3_table_buckets.test"
@@ -51,6 +52,17 @@ func TestAccS3TableBucket_basic(t *testing.T) {
 				ExpectNonEmptyPlan: false,
 				ConfigPlanChecks: resource.ConfigPlanChecks{
 					PostApplyPreRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+			},
+			{
+				// name is create-only: changing it must plan a replacement.
+				Config:             testAccS3TableBucketResourceOnly(otherName),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PostApplyPreRefresh: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(resourceName, plancheck.ResourceActionReplace),
+					},
 				},
 			},
 			{
@@ -147,7 +159,7 @@ func testAccCheckS3TableBucketListed(dataSourceName, bucketName string) resource
 }
 
 func testAccCheckS3TableBucketDestroy(s *terraform.State) error {
-	client, err := testAccCheckS3TablesClient()
+	tables, err := testAccCheckS3TablesClient()
 	if err != nil {
 		return err
 	}
@@ -160,14 +172,14 @@ func testAccCheckS3TableBucketDestroy(s *terraform.State) error {
 		if name == "" {
 			continue
 		}
-		listed, err := client.RustClient.S3Tables().ListTableBuckets(context.Background(), rustfs.TableBucketListOptions{
+		listed, err := listAllS3TableBuckets(context.Background(), tables, rustfs.TableBucketListOptions{
 			Prefix: name,
 			Type:   rustfs.TableBucketTypeCustomer,
 		})
 		if err != nil {
 			return fmt.Errorf("listing table buckets to check destroy of %q: %w", name, err)
 		}
-		for _, bucket := range listed.TableBuckets {
+		for _, bucket := range listed {
 			if bucket.Name == name {
 				return fmt.Errorf("S3 table bucket %q still exists with ARN %s", name, bucket.ARN)
 			}
@@ -176,7 +188,7 @@ func testAccCheckS3TableBucketDestroy(s *terraform.State) error {
 	return nil
 }
 
-func testAccCheckS3TablesClient() (*AllClient, error) {
+func testAccCheckS3TablesClient() (rustfs.S3TablesClient, error) {
 	resp, err := configureProviderValue(RustfsProviderModel{
 		Endpoint:     types.StringNull(),
 		AccessKey:    types.StringNull(),
@@ -187,14 +199,18 @@ func testAccCheckS3TablesClient() (*AllClient, error) {
 		Insecure:     types.BoolNull(),
 	})
 	if err != nil {
-		return nil, err
+		return rustfs.S3TablesClient{}, err
 	}
 	if resp.Diagnostics.HasError() {
-		return nil, fmt.Errorf("provider configure: %v", resp.Diagnostics)
+		return rustfs.S3TablesClient{}, fmt.Errorf("provider configure: %v", resp.Diagnostics)
 	}
 	client, ok := resp.ResourceData.(*AllClient)
 	if !ok {
-		return nil, fmt.Errorf("expected *AllClient in ResourceData, got %T", resp.ResourceData)
+		return rustfs.S3TablesClient{}, fmt.Errorf("expected *AllClient in ResourceData, got %T", resp.ResourceData)
 	}
-	return client, nil
+	tables, err := newS3TablesClient(client)
+	if err != nil {
+		return rustfs.S3TablesClient{}, err
+	}
+	return tables, nil
 }

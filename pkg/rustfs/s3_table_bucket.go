@@ -71,7 +71,11 @@ type createTableBucketResponse struct {
 	ARN string `json:"arn"`
 }
 
-var tableBucketNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*[a-z0-9]$`)
+var (
+	tableBucketNamePattern      = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*[a-z0-9]$`)
+	tableBucketPartitionPattern = regexp.MustCompile(`^aws(-[a-z0-9]+)*$`)
+	tableBucketAccountPattern   = regexp.MustCompile(`^[0-9]+$`)
+)
 
 // ValidateTableBucketName applies the server's table bucket name rules before a
 // request is sent: 3 to 63 lowercase letters, digits or hyphens, starting and
@@ -99,8 +103,8 @@ func ValidateTableBucketName(name string) error {
 
 // ParseTableBucketARN validates the ARN shape the S3 Tables control plane
 // addresses by (the ARN is a percent-encoded path segment on GET/DELETE) and
-// extracts its parts. The account segment may be empty, matching ARN forms
-// where the service does not carry an account id.
+// extracts its parts. The partition must be an aws partition (aws, aws-cn,
+// aws-us-gov, ...) and the account segment must be digits.
 func ParseTableBucketARN(raw string) (TableBucketARN, error) {
 	const shape = "arn:<partition>:s3tables:<region>:<account>:bucket/<name>"
 	parts := strings.SplitN(raw, ":", 6)
@@ -110,11 +114,17 @@ func ParseTableBucketARN(raw string) (TableBucketARN, error) {
 	if parts[1] == "" {
 		return TableBucketARN{}, fmt.Errorf("invalid table bucket ARN %q: missing partition (expected %s)", raw, shape)
 	}
+	if !tableBucketPartitionPattern.MatchString(parts[1]) {
+		return TableBucketARN{}, fmt.Errorf("invalid table bucket ARN %q: invalid partition %q (expected aws, aws-cn, aws-us-gov or another aws-* partition)", raw, parts[1])
+	}
 	if parts[2] != ServiceS3Tables {
 		return TableBucketARN{}, fmt.Errorf("invalid table bucket ARN %q: service must be %q (expected %s)", raw, ServiceS3Tables, shape)
 	}
 	if parts[3] == "" || strings.TrimSpace(parts[3]) != parts[3] {
 		return TableBucketARN{}, fmt.Errorf("invalid table bucket ARN %q: missing region (expected %s)", raw, shape)
+	}
+	if !tableBucketAccountPattern.MatchString(parts[4]) {
+		return TableBucketARN{}, fmt.Errorf("invalid table bucket ARN %q: account id %q must contain only digits", raw, parts[4])
 	}
 	if !strings.HasPrefix(parts[5], "bucket/") {
 		return TableBucketARN{}, fmt.Errorf("invalid table bucket ARN %q: resource must be bucket/<name> (expected %s)", raw, shape)

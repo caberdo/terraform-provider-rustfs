@@ -150,10 +150,9 @@ type xmlErrorBody struct {
 }
 
 type jsonErrorBody struct {
-	Code         string `json:"code"`
-	Type         string `json:"__type"`
-	Message      string `json:"message"`
-	MessageUpper string `json:"Message"`
+	Code    string `json:"code"`
+	Type    string `json:"__type"`
+	Message string `json:"message"`
 }
 
 // parseAPIError turns a non-2xx response into an *APIError. XML parsing wins
@@ -171,16 +170,12 @@ func parseAPIError(resp *http.Response, body []byte) *APIError {
 	}
 
 	var je jsonErrorBody
-	if err := json.Unmarshal(body, &je); err == nil && (je.Code != "" || je.Type != "" || je.Message != "" || je.MessageUpper != "") {
+	if err := json.Unmarshal(body, &je); err == nil && (je.Code != "" || je.Type != "" || je.Message != "") {
 		code := je.Code
 		if code == "" {
 			code = normalizeJSONErrorType(je.Type)
 		}
-		message := je.Message
-		if message == "" {
-			message = je.MessageUpper
-		}
-		e.Code, e.Message = code, message
+		e.Code, e.Message = code, je.Message
 	}
 
 	return e
