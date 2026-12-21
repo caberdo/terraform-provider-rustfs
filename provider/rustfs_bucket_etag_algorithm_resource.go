@@ -94,23 +94,23 @@ func (r *BucketETagAlgorithmResource) Configure(_ context.Context, req resource.
 }
 
 func bucketETagMissing(err error) bool {
-	if err == nil {
+	if err == nil || rustfs.IsUnsupportedFeature(err) {
 		return false
-	}
-	if rustfs.IsAPIErrorCode(err, "NoSuchBucket") {
-		return true
 	}
 	var apiErr *rustfs.APIError
-	if errors.As(err, &apiErr) && apiErr.StatusCode == 404 {
-		return true
-	}
-	if rustfs.IsUnsupportedFeature(err) {
+	if !errors.As(err, &apiErr) {
 		return false
 	}
-	msg := err.Error()
-	return strings.Contains(msg, "NoSuchBucket") ||
-		strings.Contains(msg, "Bucket not found") ||
-		strings.Contains(msg, "bucket not found")
+	switch apiErr.Code {
+	case "NoSuchBucket", "NotFound":
+		return apiErr.StatusCode == 404 || apiErr.StatusCode == 410
+	case "InternalError":
+		// RustFS answers some bucket-scoped delete routes with 500
+		// InternalError "failed to capture bucket incarnation: Bucket not found".
+		return apiErr.StatusCode == 500 && strings.Contains(apiErr.Message, "Bucket not found")
+	default:
+		return false
+	}
 }
 
 func (r *BucketETagAlgorithmResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {

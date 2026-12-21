@@ -153,12 +153,11 @@ func (r *quotaResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 				Description: "Bytes of the quota",
 			},
 			"metadata_reload": schema.StringAttribute{
-				Optional: true,
 				Computed: true,
 				Description: "Status of the peer metadata reload reported by RustFS 1.1.0 after the last set or " +
-					"clear: `complete`, `incomplete` or `unknown`. Server-defined and read-only: it is never " +
-					"sent in a request. Null on older servers and after a refresh, because GET does not " +
-					"report the field.",
+					"clear: `complete`, `incomplete` or `unknown`. Server-reported and read-only; it cannot be " +
+					"configured and is never sent in a request. Null on older servers and after a refresh, " +
+					"because GET does not report the field.",
 			},
 		},
 	}

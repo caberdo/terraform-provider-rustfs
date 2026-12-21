@@ -177,14 +177,14 @@ func TestBucketsDataSourcePaginationParameters(t *testing.T) {
 }
 
 func TestQuotaMetadataReloadProviderSurfaces(t *testing.T) {
-	t.Run("resource schema exposes optional computed metadata_reload", func(t *testing.T) {
+	t.Run("resource schema exposes computed-only metadata_reload", func(t *testing.T) {
 		sch := resourceSchemaOf(t, NewquotaResource())
 		attr, ok := sch.GetAttributes()["metadata_reload"]
 		if !ok {
 			t.Fatal("missing metadata_reload")
 		}
-		if !attr.IsOptional() || !attr.IsComputed() {
-			t.Errorf("metadata_reload must be optional+computed: %+v", attr)
+		if !attr.IsComputed() || attr.IsOptional() || attr.IsRequired() {
+			t.Errorf("metadata_reload must be computed only: %+v", attr)
 		}
 		if attr.GetDescription() == "" {
 			t.Error("metadata_reload has no description")

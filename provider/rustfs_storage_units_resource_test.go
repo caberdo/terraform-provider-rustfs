@@ -122,6 +122,28 @@ func TestStorageUnitsResourceLifecyclePaths(t *testing.T) {
 		assertStateString(t, resp.State, path.Root("units"), "binary")
 	})
 
+	t.Run("read reports server error and keeps state", func(t *testing.T) {
+		client, _ := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodGet, status: http.StatusForbidden, body: s3ErrorXML("AccessDenied", "nope")},
+		)
+		h := newCRUDHarness(t, NewStorageUnitsResource(), client)
+		resp := h.read(&StorageUnitsResourceModel{ID: types.StringValue("storage-units"), Units: types.StringValue("decimal")})
+		assertErrorDiagnostic(t, resp.Diagnostics, "Error reading storage units", "AccessDenied")
+		assertStatePresent(t, resp.State)
+	})
+
+	t.Run("create falls back to plan when response omits units", func(t *testing.T) {
+		client, _ := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodPut, status: http.StatusOK, body: ""},
+		)
+		h := newCRUDHarness(t, NewStorageUnitsResource(), client)
+		resp := h.create(storageUnitsModel("decimal"))
+		requireNoDiagnostics(t, resp.Diagnostics)
+		assertStateString(t, resp.State, path.Root("units"), "decimal")
+	})
+
 	t.Run("update changes units", func(t *testing.T) {
 		client, rec := routedClient(t,
 			v110HealthinfoRoute("refs/tags/1.1.0"),
@@ -132,6 +154,33 @@ func TestStorageUnitsResourceLifecyclePaths(t *testing.T) {
 		requireNoDiagnostics(t, resp.Diagnostics)
 		rec.assertRequest(t, "PUT")
 		assertStateString(t, resp.State, path.Root("units"), "binary")
+	})
+
+	t.Run("update failure keeps prior state", func(t *testing.T) {
+		client, _ := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodPut, status: http.StatusForbidden, body: s3ErrorXML("AccessDenied", "nope")},
+		)
+		h := newCRUDHarness(t, NewStorageUnitsResource(), client)
+		resp := h.update(storageUnitsModel("binary"), storageUnitsModel("decimal"))
+		assertErrorDiagnostic(t, resp.Diagnostics, "Error updating storage units", "AccessDenied")
+		assertStateString(t, resp.State, path.Root("units"), "decimal")
+	})
+
+	t.Run("old server rejects update before PUT", func(t *testing.T) {
+		client, rec := routedClient(t, v110HealthinfoRoute("refs/tags/1.0.7"))
+		h := newCRUDHarness(t, NewStorageUnitsResource(), client)
+		resp := h.update(storageUnitsModel("binary"), storageUnitsModel("decimal"))
+		assertDiagnosticDetail(t, resp.Diagnostics, "RustFS 1.0.7")
+		rec.assertNoRequest(t, "PUT")
+	})
+
+	t.Run("old server rejects delete before PUT", func(t *testing.T) {
+		client, rec := routedClient(t, v110HealthinfoRoute("refs/tags/1.0.7"))
+		h := newCRUDHarness(t, NewStorageUnitsResource(), client)
+		resp := h.delete(storageUnitsModel("decimal"))
+		assertDiagnosticDetail(t, resp.Diagnostics, "RustFS 1.0.7")
+		rec.assertNoRequest(t, "PUT")
 	})
 
 	t.Run("delete resets to binary and emits warning", func(t *testing.T) {
@@ -168,6 +217,11 @@ func TestStorageUnitsResourceLifecyclePaths(t *testing.T) {
 		importer.ImportState(context.Background(), resource.ImportStateRequest{ID: "storage-units"}, resp)
 		requireNoDiagnostics(t, resp.Diagnostics)
 		assertStateString(t, resp.State, path.Root("id"), "storage-units")
+
+		empty := &resource.ImportStateResponse{State: resourceState(t, resourceSchemaOf(t, r), storageUnitsModel("decimal"))}
+		importer.ImportState(context.Background(), resource.ImportStateRequest{ID: ""}, empty)
+		requireNoDiagnostics(t, empty.Diagnostics)
+		assertStateString(t, empty.State, path.Root("id"), "storage-units")
 
 		bad := &resource.ImportStateResponse{State: resourceState(t, resourceSchemaOf(t, r), storageUnitsModel("decimal"))}
 		importer.ImportState(context.Background(), resource.ImportStateRequest{ID: "other"}, bad)

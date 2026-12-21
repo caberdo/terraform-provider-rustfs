@@ -16,6 +16,14 @@ List S3 buckets in rustfs. Without optional inputs this issues the same plain Li
 # serves the whole list.
 data "rustfs_buckets" "all" {}
 
+# On RustFS 1.1.0 or later, paginate and filter with prefix/max_buckets. The
+# continuation_token attribute is both an optional input (the token to fetch)
+# and the computed next-page token from the response (null when complete).
+data "rustfs_buckets" "page" {
+  prefix      = "team-"
+  max_buckets = 100
+}
+
 output "bucket_names" {
   value = [for bucket in data.rustfs_buckets.all.buckets : bucket.name]
 }
@@ -27,7 +35,7 @@ output "bucket_names" {
 ### Optional
 
 - `bucket_region` (String) Restrict the listing to buckets in this deployment region; must match the server endpoint region. Requires RustFS 1.1.0 or later.
-- `continuation_token` (String) Opaque continuation token from a previous page to pass to the next request. On output it is the token for the next page, or null when the listing is complete. Requires RustFS 1.1.0 or later to send as input.
+- `continuation_token` (String) Dual input/output continuation token. Configure it to request the next page from a previous response; after Read it holds the response's next-page token (or null when the listing is complete), so the computed output replaces a configured input value in state. Sending it requires RustFS 1.1.0 or later.
 - `max_buckets` (Number) Maximum number of buckets to return in this page (1 to 10000). Requires RustFS 1.1.0 or later.
 - `prefix` (String) Return only buckets whose names begin with this prefix. Requires RustFS 1.1.0 or later.
 

@@ -80,9 +80,12 @@ func (d *bucketsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 				},
 			},
 			"continuation_token": schema.StringAttribute{
-				Optional:    true,
-				Computed:    true,
-				Description: "Opaque continuation token from a previous page to pass to the next request. On output it is the token for the next page, or null when the listing is complete. Requires RustFS 1.1.0 or later to send as input.",
+				Optional: true,
+				Computed: true,
+				Description: "Dual input/output continuation token. Configure it to request the next page from a " +
+					"previous response; after Read it holds the response's next-page token (or null when the " +
+					"listing is complete), so the computed output replaces a configured input value in state. " +
+					"Sending it requires RustFS 1.1.0 or later.",
 			},
 			"bucket_region": schema.StringAttribute{
 				Optional:    true,

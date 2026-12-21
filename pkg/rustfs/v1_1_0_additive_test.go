@@ -54,7 +54,7 @@ func TestQuotaMetadataReloadDecoding(t *testing.T) {
 		}))
 		defer srv.Close()
 		client := New(&RustfsAdminConfig{Endpoint: strings.TrimPrefix(srv.URL, "http://"), AccessKey: "a", AccessSecret: "s"})
-		got, err := client.SetQuota(context.Background(), Quota{Bucket: "b", Quota: 100})
+		got, err := client.SetQuota(context.Background(), Quota{Bucket: "b", Quota: 100, MetadataReload: "complete"})
 		if err != nil {
 			t.Fatalf("set: %v", err)
 		}
@@ -63,6 +63,13 @@ func TestQuotaMetadataReloadDecoding(t *testing.T) {
 		}
 		if _, present := requestBody["metadata_reload"]; present {
 			t.Errorf("request body must not send metadata_reload: %v", requestBody)
+		}
+		encoded, err := json.Marshal(Quota{Bucket: "b", Quota: 100, MetadataReload: "complete"})
+		if err != nil {
+			t.Fatalf("marshal populated quota: %v", err)
+		}
+		if strings.Contains(string(encoded), "metadata_reload") {
+			t.Errorf("marshaled quota leaked read-only metadata_reload: %s", encoded)
 		}
 	})
 
@@ -155,5 +162,49 @@ func TestV110FeatureSpecs(t *testing.T) {
 		if spec.minVersion == nil || spec.minVersion.String() != "1.1.0" {
 			t.Errorf("%s minVersion = %v, want 1.1.0", feature, spec.minVersion)
 		}
+	}
+}
+
+func TestQuotaMetadataReloadErrorBranches(t *testing.T) {
+	var quota Quota
+	if err := quota.UnmarshalJSON([]byte("not-json")); err == nil {
+		t.Error("expected invalid JSON unmarshal error")
+	}
+	if err := quota.UnmarshalJSON([]byte(`{"metadata_reload":123}`)); err == nil {
+		t.Error("expected malformed metadata_reload unmarshal error")
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			_, _ = io.WriteString(w, `{`)
+		case http.MethodPut:
+			_, _ = io.WriteString(w, `{`)
+		case http.MethodDelete:
+			_, _ = io.WriteString(w, `{`)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+	client := New(&RustfsAdminConfig{Endpoint: strings.TrimPrefix(srv.URL, "http://"), AccessKey: "a", AccessSecret: "s"})
+	if _, err := client.ReadQuota(context.Background(), "b"); err == nil {
+		t.Error("expected ReadQuota decode error")
+	}
+	if _, err := client.SetQuota(context.Background(), Quota{Bucket: "b", Quota: 1}); err == nil {
+		t.Error("expected SetQuota decode error")
+	}
+	if _, err := client.DeleteQuota(context.Background(), "b"); err == nil {
+		t.Error("expected DeleteQuota decode error")
+	}
+
+	emptyBucketSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"quota":null,"quota_type":"HARD","metadata_reload":{"status":"complete"}}`)
+	}))
+	defer emptyBucketSrv.Close()
+	client = New(&RustfsAdminConfig{Endpoint: strings.TrimPrefix(emptyBucketSrv.URL, "http://"), AccessKey: "a", AccessSecret: "s"})
+	got, err := client.DeleteQuota(context.Background(), "b")
+	if err != nil || got.Bucket != "b" || got.MetadataReload != "complete" {
+		t.Errorf("delete = %+v err=%v", got, err)
 	}
 }

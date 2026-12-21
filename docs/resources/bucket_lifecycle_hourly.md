@@ -33,9 +33,18 @@ JSON
 ### Required
 
 - `bucket` (String) Name of the bucket whose hourly lifecycle configuration is managed. Changing it forces replacement.
-- `document` (String) Hourly lifecycle configuration as a JSON object with `version` and `rules`: `{"version":1,"rules":[{"id":"runner-cache","status":"Enabled","hours":6,"filter":{"prefix":"cache/"}}]}`. The provider stores the canonical server document with `revision` removed, so copying a GET response including `revision` is accepted and the next plan compares the canonical form.
+- `document` (String) Hourly lifecycle configuration as a JSON object with `version` and `rules`: `{"version":1,"rules":[{"id":"runner-cache","status":"Enabled","hours":6,"filter":{"prefix":"cache/"}}]}`. Pretty-printed, reordered and revision-bearing documents are accepted; the configured document is stored as written while normalization (including stripping `revision`) is used for the request, and reads only replace state when the server document is semantically different.
 
 ### Read-Only
 
 - `id` (String) The bucket name.
 - `revision` (String) Server-managed optimistic concurrency revision of the current document, used as If-Match on updates.
+
+## Import
+
+Import is supported using the following syntax:
+
+```shell
+# Import an existing hourly lifecycle configuration by bucket name.
+terraform import rustfs_bucket_lifecycle_hourly.runner_cache my-bucket
+```

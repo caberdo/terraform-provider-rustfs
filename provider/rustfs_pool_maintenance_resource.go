@@ -213,22 +213,10 @@ func (r *PoolMaintenanceResource) Read(ctx context.Context, req resource.ReadReq
 		)
 		return
 	}
-	// When the server reports a pool list and the tracked pool is absent, the
-	// pool was retired (or the resource points at an unknown pool). Drop it from
-	// state so Terraform plans a recreate against a valid pool.
-	if len(status.Pools) > 0 {
-		found := false
-		for _, pool := range status.Pools {
-			if pool.Name == state.Pool.ValueString() {
-				found = true
-				break
-			}
-		}
-		if !found {
-			resp.State.RemoveResource(ctx)
-			return
-		}
-	}
+	// The status route's pool list (activePools geometry on RustFS 1.1.0) is
+	// not a confirmed full inventory of pool resources. Absence of the tracked
+	// pool therefore does not prove it was retired, so keep state and converge
+	// on the deployment-wide active flag instead of dropping the resource.
 	if status.Active {
 		state.State = types.StringValue("maintenance")
 		if status.Mode != "" {
@@ -281,6 +269,11 @@ func (r *PoolMaintenanceResource) Delete(ctx context.Context, req resource.Delet
 			resp.Diagnostics.AddError("Pool maintenance is not available on this RustFS server", err.Error())
 			return
 		}
+		resp.Diagnostics.AddError(
+			"Error exiting pool maintenance",
+			"Could not check the server capability before exiting pool maintenance: "+err.Error(),
+		)
+		return
 	}
 	if _, err := r.client.RustClient.ExitPoolMaintenance(ctx, rustfs.PoolMaintenanceExitRequest{Pool: state.Pool.ValueString()}); err != nil {
 		if poolMaintenanceAlreadyNormal(err) {

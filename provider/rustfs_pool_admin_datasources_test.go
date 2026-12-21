@@ -5,13 +5,16 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"os"
 	"testing"
 
 	"github.com/caberdo/terraform-provider-rustfs/pkg/rustfs"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	tfresource "github.com/hashicorp/terraform-plugin-testing/helper/resource"
 )
 
 // v110ReadPoolDataSource drives a data source Read against a client and returns the
@@ -205,6 +208,28 @@ func TestPoolConfigCheckDataSourceRead(t *testing.T) {
 	})
 }
 
+func TestPoolConfigCheckDataSourceReadWithCandidateFields(t *testing.T) {
+	volumes, diags := types.ListValueFrom(context.Background(), types.StringType, []string{"/data"})
+	requireNoDiagnostics(t, diags)
+	model := emptyPoolConfigCheckModel()
+	model.Mode = types.StringValue("expand")
+	model.Volumes = volumes
+	model.VolumesSpec = types.StringValue("/data")
+	model.ConfigFilePath = types.StringValue("/etc/default/rustfs")
+	client, rec := routedClient(t,
+		v110HealthinfoRoute("refs/tags/1.1.0"),
+		requestRoute{method: http.MethodPost, pathContains: "/pools/config/check", status: http.StatusOK, body: `{"valid":true,"mode":"expand","configFilePath":"/etc/default/rustfs","summary":"ok"}`},
+	)
+	resp := v110ReadPoolDataSource(t, NewPoolConfigCheckDataSource(), client, model)
+	requireNoDiagnostics(t, resp.Diagnostics)
+	rec.assertRequest(t, "/pools/config/check")
+	var got PoolConfigCheckDataSourceModel
+	requireNoDiagnostics(t, resp.State.Get(context.Background(), &got))
+	if got.Mode.ValueString() != "expand" || got.ConfigFilePath.ValueString() != "/etc/default/rustfs" {
+		t.Errorf("state = %+v", got)
+	}
+}
+
 func TestPoolPreflightDataSourceSchema(t *testing.T) {
 	sch := dataSourceSchemaOf(t, NewPoolPreflightDataSource())
 	for _, name := range []string{
@@ -252,5 +277,101 @@ func TestPoolPreflightDataSourceRead(t *testing.T) {
 
 func TestAccPoolDataSources(t *testing.T) {
 	testAccSkipUnlessServerVersion(t, rustfs.Version{Major: 1, Minor: 1, Patch: 0})
-	t.Skip("pool maintenance, config-check and preflight surfaces require a disposable multi-pool fixture")
+	volumesSpec := os.Getenv("RUSTFS_POOL_PREFLIGHT_VOLUMES_SPEC")
+	if volumesSpec == "" {
+		t.Skip("set RUSTFS_POOL_PREFLIGHT_VOLUMES_SPEC to a candidate volume list on a disposable multi-pool RustFS 1.1.0 fixture; preflight probes candidate disks")
+	}
+	config := testAccProviderConfig() + fmt.Sprintf(`
+data "rustfs_pool_maintenance_status" "test" {}
+
+data "rustfs_pool_config_check" "test" {
+  volumes_spec = %q
+}
+
+data "rustfs_pool_preflight" "test" {
+  volumes_spec = %q
+}
+`, volumesSpec, volumesSpec)
+	tfresource.ParallelTest(t, tfresource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []tfresource.TestStep{
+			{
+				Config: config,
+				Check: tfresource.ComposeTestCheckFunc(
+					tfresource.TestCheckResourceAttrSet("data.rustfs_pool_maintenance_status.test", "raw_json"),
+					tfresource.TestCheckResourceAttrSet("data.rustfs_pool_config_check.test", "raw_json"),
+					tfresource.TestCheckResourceAttrSet("data.rustfs_pool_preflight.test", "raw_json"),
+				),
+			},
+		},
+	})
+}
+
+func TestPoolAdminDataSourcesConfigureAndErrorPaths(t *testing.T) {
+	t.Run("configure handles nil and foreign provider data", func(t *testing.T) {
+		dataSources := map[string]datasource.DataSource{
+			"maintenance status": NewPoolMaintenanceStatusDataSource(),
+			"config check":       NewPoolConfigCheckDataSource(),
+			"preflight":          NewPoolPreflightDataSource(),
+		}
+		for name, d := range dataSources {
+			t.Run(name, func(t *testing.T) {
+				configured := d.(datasource.DataSourceWithConfigure)
+				nilResp := &datasource.ConfigureResponse{}
+				configured.Configure(context.Background(), datasource.ConfigureRequest{}, nilResp)
+				requireNoDiagnostics(t, nilResp.Diagnostics)
+
+				badResp := &datasource.ConfigureResponse{}
+				configured.Configure(context.Background(), datasource.ConfigureRequest{ProviderData: "not-a-client"}, badResp)
+				assertDiagnosticSummary(t, badResp.Diagnostics, "Unexpected Data Source Configure Type")
+			})
+		}
+	})
+
+	t.Run("maintenance status reports network failure", func(t *testing.T) {
+		client, _ := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodGet, pathContains: "/pools/maintenance/status", status: http.StatusForbidden, body: s3ErrorXML("AccessDenied", "nope")},
+		)
+		resp := v110ReadPoolDataSource(t, NewPoolMaintenanceStatusDataSource(), client, emptyPoolMaintenanceStatusModel())
+		assertErrorDiagnostic(t, resp.Diagnostics, "Error reading pool maintenance status", "AccessDenied")
+	})
+
+	t.Run("config check reports empty response and server failures", func(t *testing.T) {
+		client, _ := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodPost, pathContains: "/pools/config/check", status: http.StatusOK, body: ""},
+		)
+		resp := v110ReadPoolDataSource(t, NewPoolConfigCheckDataSource(), client, emptyPoolConfigCheckModel())
+		assertErrorDiagnostic(t, resp.Diagnostics, "Error checking pool configuration", "empty response body")
+
+		client, _ = routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodPost, pathContains: "/pools/config/check", status: http.StatusForbidden, body: s3ErrorXML("AccessDenied", "nope")},
+		)
+		resp = v110ReadPoolDataSource(t, NewPoolConfigCheckDataSource(), client, emptyPoolConfigCheckModel())
+		assertErrorDiagnostic(t, resp.Diagnostics, "Error checking pool configuration", "AccessDenied")
+	})
+
+	t.Run("preflight reports failure and supports missing nested config check", func(t *testing.T) {
+		client, _ := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodPost, pathContains: "/pools/preflight", status: http.StatusNotImplemented, body: s3ErrorXML("NotImplemented", "no")},
+		)
+		resp := v110ReadPoolDataSource(t, NewPoolPreflightDataSource(), client, emptyPoolPreflightModel())
+		assertErrorDiagnostic(t, resp.Diagnostics, "Error running pool preflight", "POST /rustfs/admin/v3/pools/preflight")
+
+		client, _ = routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodPost, pathContains: "/pools/preflight", status: http.StatusOK, body: `{"ready":false,"summary":"not ready"}`},
+		)
+		resp = v110ReadPoolDataSource(t, NewPoolPreflightDataSource(), client, emptyPoolPreflightModel())
+		requireNoDiagnostics(t, resp.Diagnostics)
+		var got PoolPreflightDataSourceModel
+		requireNoDiagnostics(t, resp.State.Get(context.Background(), &got))
+		if !got.ConfigCheckValid.IsNull() {
+			t.Errorf("config_check_valid = %v, want null", got.ConfigCheckValid)
+		}
+	})
 }

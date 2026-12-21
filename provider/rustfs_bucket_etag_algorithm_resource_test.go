@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"strings"
 	"testing"
 
 	"github.com/caberdo/terraform-provider-rustfs/pkg/rustfs"
@@ -151,6 +150,17 @@ func TestBucketETagAlgorithmResourceLifecyclePaths(t *testing.T) {
 		assertStateRemoved(t, resp.State)
 	})
 
+	t.Run("read bare 404 keeps state instead of treating it as missing", func(t *testing.T) {
+		client, _ := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodGet, status: http.StatusNotFound, body: ""},
+		)
+		h := newCRUDHarness(t, NewBucketETagAlgorithmResource(), client)
+		resp := h.read(etagModel("xxh3"))
+		assertDiagnosticDetail(t, resp.Diagnostics, "/rustfs/admin/v3/bucket-etag/{bucket}")
+		assertStatePresent(t, resp.State)
+	})
+
 	t.Run("read reports other failures and keeps state", func(t *testing.T) {
 		client, _ := routedClient(t,
 			v110HealthinfoRoute("refs/tags/1.1.0"),
@@ -200,6 +210,26 @@ func TestBucketETagAlgorithmResourceLifecyclePaths(t *testing.T) {
 		}
 	})
 
+	t.Run("delete bare 404 is an error not a silent success", func(t *testing.T) {
+		client, _ := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodDelete, status: http.StatusNotFound, body: ""},
+		)
+		h := newCRUDHarness(t, NewBucketETagAlgorithmResource(), client)
+		resp := h.delete(etagModel("xxh3"))
+		assertDiagnosticDetail(t, resp.Diagnostics, "/rustfs/admin/v3/bucket-etag/{bucket}")
+	})
+
+	t.Run("delete tolerates structured InternalError bucket not found", func(t *testing.T) {
+		client, _ := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodDelete, status: http.StatusInternalServerError, body: s3ErrorXML("InternalError", "failed to capture bucket incarnation: Bucket not found: tf-test")},
+		)
+		h := newCRUDHarness(t, NewBucketETagAlgorithmResource(), client)
+		resp := h.delete(etagModel("xxh3"))
+		requireNoDiagnostics(t, resp.Diagnostics)
+	})
+
 	t.Run("delete reports real server errors", func(t *testing.T) {
 		client, _ := routedClient(t,
 			v110HealthinfoRoute("refs/tags/1.1.0"),
@@ -208,6 +238,15 @@ func TestBucketETagAlgorithmResourceLifecyclePaths(t *testing.T) {
 		h := newCRUDHarness(t, NewBucketETagAlgorithmResource(), client)
 		resp := h.delete(etagModel("xxh3"))
 		assertErrorDiagnostic(t, resp.Diagnostics, "Error deleting bucket ETag algorithm", "AccessDenied")
+	})
+
+	t.Run("import passes through bucket", func(t *testing.T) {
+		r := NewBucketETagAlgorithmResource()
+		importer := r.(resource.ResourceWithImportState)
+		resp := &resource.ImportStateResponse{State: resourceState(t, resourceSchemaOf(t, r), etagModel("xxh3"))}
+		importer.ImportState(context.Background(), resource.ImportStateRequest{ID: "tf-test"}, resp)
+		requireNoDiagnostics(t, resp.Diagnostics)
+		assertStateString(t, resp.State, path.Root("bucket"), "tf-test")
 	})
 
 	t.Run("configure rejects foreign provider data", func(t *testing.T) {
@@ -289,10 +328,10 @@ func testAccCheckBucketETagDestroy(s *terraform.State) error {
 		bucket := rs.Primary.Attributes["bucket"]
 		got, err := client.GetBucketETagAlgorithm(context.Background(), bucket)
 		if err != nil {
-			if strings.Contains(err.Error(), "NoSuchBucket") {
+			if rustfs.IsAPIErrorCode(err, "NoSuchBucket") {
 				continue
 			}
-			continue
+			return fmt.Errorf("read ETag algorithm for %s during destroy check: %w", bucket, err)
 		}
 		if got.Algorithm != "" {
 			return fmt.Errorf("ETag algorithm override for %s still exists: %q", bucket, got.Algorithm)

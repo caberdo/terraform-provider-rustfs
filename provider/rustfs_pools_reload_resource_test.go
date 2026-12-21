@@ -5,7 +5,9 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"os"
 	"testing"
 
 	"github.com/caberdo/terraform-provider-rustfs/pkg/rustfs"
@@ -13,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	tfresource "github.com/hashicorp/terraform-plugin-testing/helper/resource"
 )
 
 func TestPoolsReloadResourceSchema(t *testing.T) {
@@ -91,6 +94,56 @@ func TestPoolsReloadResourceLifecyclePaths(t *testing.T) {
 		assertStateString(t, resp.State, path.Root("message"), "again")
 	})
 
+	t.Run("create sends configured request fields", func(t *testing.T) {
+		volumes, diags := types.ListValueFrom(context.Background(), types.StringType, []string{"/data", "/data2"})
+		requireNoDiagnostics(t, diags)
+		plan := poolsReloadModel(nullStringMap())
+		plan.Mode = types.StringValue("expand")
+		plan.Volumes = volumes
+		plan.VolumesSpec = types.StringValue("/data /data2")
+		plan.ConfigFilePath = types.StringValue("/etc/default/rustfs")
+		plan.RequireMaintenance = types.BoolValue(false)
+		client, rec := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodPost, pathContains: "/pools/reload", status: http.StatusOK, body: `{"reloaded":true,"newGeneration":9}`},
+		)
+		h := newCRUDHarness(t, NewPoolsReloadResource(), client)
+		resp := h.create(plan)
+		requireNoDiagnostics(t, resp.Diagnostics)
+		rec.assertRequest(t, "/pools/reload")
+		var got PoolsReloadResourceModel
+		requireNoDiagnostics(t, resp.State.Get(context.Background(), &got))
+		if got.NewGeneration.ValueInt64() != 9 {
+			t.Errorf("new_generation = %d", got.NewGeneration.ValueInt64())
+		}
+	})
+
+	t.Run("update failure keeps prior state", func(t *testing.T) {
+		client, _ := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodPost, pathContains: "/pools/reload", status: http.StatusForbidden, body: s3ErrorXML("AccessDenied", "nope")},
+		)
+		h := newCRUDHarness(t, NewPoolsReloadResource(), client)
+		state := poolsReloadModel(nullStringMap())
+		state.ID = types.StringValue("pools-reload")
+		state.Message = types.StringValue("prior")
+		resp := h.update(poolsReloadModel(triggersMap(t, "run", "2")), state)
+		assertErrorDiagnostic(t, resp.Diagnostics, "Error reloading pools", "AccessDenied")
+		assertStateString(t, resp.State, path.Root("message"), "prior")
+	})
+
+	t.Run("501 on reload names route and version", func(t *testing.T) {
+		client, _ := routedClient(t,
+			v110HealthinfoRoute("nightly"),
+			requestRoute{method: http.MethodPost, pathContains: "/pools/reload", status: http.StatusNotImplemented, body: s3ErrorXML("NotImplemented", "no")},
+		)
+		h := newCRUDHarness(t, NewPoolsReloadResource(), client)
+		plan := poolsReloadModel(nullStringMap())
+		resp := h.create(plan)
+		assertErrorDiagnostic(t, resp.Diagnostics, "Pools reload is not available on this RustFS server", "POST /rustfs/admin/v3/pools/reload")
+		h.assertNoPartialState(resp, plan)
+	})
+
 	t.Run("create failure writes no state", func(t *testing.T) {
 		client, _ := routedClient(t,
 			v110HealthinfoRoute("refs/tags/1.1.0"),
@@ -142,5 +195,33 @@ func TestPoolsReloadResourceLifecyclePaths(t *testing.T) {
 
 func TestAccPoolsReload(t *testing.T) {
 	testAccSkipUnlessServerVersion(t, rustfs.Version{Major: 1, Minor: 1, Patch: 0})
-	t.Skip("pool reload changes storage topology and needs a disposable multi-pool fixture")
+	pool := os.Getenv("RUSTFS_POOL_MAINTENANCE_TEST_POOL")
+	if os.Getenv("RUSTFS_POOLS_RELOAD_TEST") != "1" || pool == "" {
+		t.Skip("set RUSTFS_POOLS_RELOAD_TEST=1 and RUSTFS_POOL_MAINTENANCE_TEST_POOL on a disposable multi-pool RustFS 1.1.0 fixture; reload changes the storage topology")
+	}
+	config := testAccProviderConfig() + fmt.Sprintf(`
+resource "rustfs_pool_maintenance" "test" {
+  pool  = %q
+  state = "maintenance"
+  mode  = "expand"
+}
+
+resource "rustfs_pools_reload" "test" {
+  triggers   = { run = "acceptance" }
+  depends_on = [rustfs_pool_maintenance.test]
+}
+`, pool)
+	tfresource.Test(t, tfresource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []tfresource.TestStep{
+			{
+				Config: config,
+				Check: tfresource.ComposeTestCheckFunc(
+					tfresource.TestCheckResourceAttr("rustfs_pools_reload.test", "id", "pools-reload"),
+					tfresource.TestCheckResourceAttrSet("rustfs_pools_reload.test", "message"),
+				),
+			},
+		},
+	})
 }

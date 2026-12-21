@@ -5,7 +5,9 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"os"
 	"testing"
 
 	"github.com/caberdo/terraform-provider-rustfs/pkg/rustfs"
@@ -13,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	tfresource "github.com/hashicorp/terraform-plugin-testing/helper/resource"
 )
 
 const providerPoolMaintenanceStatusActive = `{
@@ -160,6 +163,29 @@ func TestPoolMaintenanceResourceLifecyclePaths(t *testing.T) {
 		assertStateString(t, resp.State, path.Root("state"), "normal")
 	})
 
+	t.Run("read keeps state when pool list omits tracked pool", func(t *testing.T) {
+		client, _ := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodGet, pathContains: "/pools/maintenance/status", status: http.StatusOK, body: `{"active":false,"activePools":[{"cmdLine":"/other"}]}`},
+		)
+		h := newCRUDHarness(t, NewPoolMaintenanceResource(), client)
+		resp := h.read(poolMaintenanceModel("maintenance", "expand"))
+		requireNoDiagnostics(t, resp.Diagnostics)
+		assertStatePresent(t, resp.State)
+		assertStateString(t, resp.State, path.Root("state"), "normal")
+	})
+
+	t.Run("read reports server error and keeps state", func(t *testing.T) {
+		client, _ := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodGet, pathContains: "/pools/maintenance/status", status: http.StatusForbidden, body: s3ErrorXML("AccessDenied", "nope")},
+		)
+		h := newCRUDHarness(t, NewPoolMaintenanceResource(), client)
+		resp := h.read(poolMaintenanceModel("maintenance", "expand"))
+		assertErrorDiagnostic(t, resp.Diagnostics, "Error reading pool maintenance status", "AccessDenied")
+		assertStatePresent(t, resp.State)
+	})
+
 	t.Run("update switches state", func(t *testing.T) {
 		client, rec := routedClient(t,
 			v110HealthinfoRoute("refs/tags/1.1.0"),
@@ -198,6 +224,14 @@ func TestPoolMaintenanceResourceLifecyclePaths(t *testing.T) {
 		}
 	})
 
+	t.Run("delete rejects old server before exit", func(t *testing.T) {
+		client, rec := routedClient(t, v110HealthinfoRoute("refs/tags/1.0.7"))
+		h := newCRUDHarness(t, NewPoolMaintenanceResource(), client)
+		resp := h.delete(poolMaintenanceModel("maintenance", "expand"))
+		assertErrorDiagnostic(t, resp.Diagnostics, "Pool maintenance is not available on this RustFS server", "RustFS 1.0.7")
+		rec.assertNoRequest(t, "/pools/maintenance/exit")
+	})
+
 	t.Run("delete reports server error", func(t *testing.T) {
 		client, _ := routedClient(t,
 			v110HealthinfoRoute("refs/tags/1.1.0"),
@@ -230,5 +264,33 @@ func TestPoolMaintenanceResourceLifecyclePaths(t *testing.T) {
 
 func TestAccPoolMaintenance(t *testing.T) {
 	testAccSkipUnlessServerVersion(t, rustfs.Version{Major: 1, Minor: 1, Patch: 0})
-	t.Skip("pool maintenance changes cluster write availability and needs a disposable multi-pool fixture")
+	pool := os.Getenv("RUSTFS_POOL_MAINTENANCE_TEST_POOL")
+	if pool == "" {
+		t.Skip("set RUSTFS_POOL_MAINTENANCE_TEST_POOL to a pool on a disposable multi-pool RustFS 1.1.0 fixture; maintenance mode is deployment-wide")
+	}
+	mode := os.Getenv("RUSTFS_POOL_MAINTENANCE_TEST_MODE")
+	if mode == "" {
+		mode = "expand"
+	}
+	config := testAccProviderConfig() + fmt.Sprintf(`
+resource "rustfs_pool_maintenance" "test" {
+  pool  = %q
+  state = "maintenance"
+  mode  = %q
+}
+`, pool, mode)
+	tfresource.Test(t, tfresource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []tfresource.TestStep{
+			{
+				Config: config,
+				Check: tfresource.ComposeTestCheckFunc(
+					tfresource.TestCheckResourceAttr("rustfs_pool_maintenance.test", "id", pool),
+					tfresource.TestCheckResourceAttr("rustfs_pool_maintenance.test", "state", "maintenance"),
+					tfresource.TestCheckResourceAttr("rustfs_pool_maintenance.test", "mode", mode),
+				),
+			},
+		},
+	})
 }

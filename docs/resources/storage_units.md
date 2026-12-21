@@ -29,3 +29,12 @@ resource "rustfs_storage_units" "example" {
 ### Read-Only
 
 - `id` (String) Fixed singleton identifier, `storage-units`.
+
+## Import
+
+Import is supported using the following syntax:
+
+```shell
+# rustfs_storage_units is a singleton with the fixed import ID "storage-units".
+terraform import rustfs_storage_units.example storage-units
+```

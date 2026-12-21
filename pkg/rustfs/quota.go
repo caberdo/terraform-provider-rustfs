@@ -4,6 +4,7 @@
 package rustfs
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -59,8 +60,10 @@ type Quota struct {
 	// the server did not report the field (GET on every release, and mutations
 	// on servers before 1.1.0). The admin API sends an object
 	// {status, unconfirmed_peers}; UnmarshalJSON keeps the status string here so
-	// callers compare against complete|incomplete|unknown.
-	MetadataReload string `json:"metadata_reload,omitempty"`
+	// callers compare against complete|incomplete|unknown. The field is read-only
+	// and deliberately excluded from marshaling so SetQuota/DeletQuota requests
+	// can never send it back to the server.
+	MetadataReload string `json:"-"`
 }
 
 // UnmarshalJSON accepts the 1.1.0 metadata_reload object ({status,
@@ -78,7 +81,7 @@ func (q *Quota) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
-	raw := bytesTrimSpace(aux.MetadataReload)
+	raw := bytes.TrimSpace(aux.MetadataReload)
 	if len(raw) == 0 || string(raw) == "null" {
 		q.MetadataReload = ""
 		return nil
@@ -96,27 +99,6 @@ func (q *Quota) UnmarshalJSON(data []byte) error {
 	}
 	q.MetadataReload = report.Status
 	return nil
-}
-
-func bytesTrimSpace(raw json.RawMessage) json.RawMessage {
-	for len(raw) > 0 {
-		switch raw[0] {
-		case ' ', '\t', '\r', '\n':
-			raw = raw[1:]
-		default:
-			goto trailing
-		}
-	}
-trailing:
-	for len(raw) > 0 {
-		switch raw[len(raw)-1] {
-		case ' ', '\t', '\r', '\n':
-			raw = raw[:len(raw)-1]
-		default:
-			return raw
-		}
-	}
-	return raw
 }
 
 func (c *RustfsAdmin) ReadQuota(ctx context.Context, bucket string) (quota Quota, err error) {
@@ -169,7 +151,7 @@ func (c *RustfsAdmin) DeleteQuota(ctx context.Context, bucket string) (Quota, er
 	if err != nil {
 		return Quota{}, err
 	}
-	if len(bytesTrimSpace(raw)) == 0 {
+	if len(bytes.TrimSpace(raw)) == 0 {
 		return Quota{Bucket: bucket}, nil
 	}
 	var quota Quota

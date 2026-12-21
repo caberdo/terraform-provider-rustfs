@@ -23,6 +23,18 @@ import (
 
 const hourlyDocA = `{"version":1,"rules":[{"id":"cache","status":"Enabled","hours":6,"filter":{"prefix":"cache/"}}]}`
 const hourlyDocB = `{"version":1,"rules":[{"id":"cache","status":"Enabled","hours":12,"filter":{"prefix":"cache/"}}]}`
+const hourlyDocBPretty = `{
+  "revision": "ignored-client-revision",
+  "rules": [
+    {
+      "filter": { "prefix": "cache/" },
+      "hours": 12,
+      "status": "Enabled",
+      "id": "cache"
+    }
+  ],
+  "version": 1
+}`
 const hourlyRevisionA = "11111111-1111-4111-8111-111111111111"
 const hourlyRevisionB = "22222222-2222-4222-8222-222222222222"
 
@@ -101,6 +113,92 @@ func TestBucketLifecycleHourlyResourceLifecyclePaths(t *testing.T) {
 		assertStateString(t, resp.State, path.Root("revision"), hourlyRevisionB)
 		assertStateString(t, resp.State, path.Root("document"), hourlyDocA)
 		assertStateString(t, resp.State, path.Root("id"), "bfx")
+	})
+
+	t.Run("create stores pretty revision-bearing plan document verbatim", func(t *testing.T) {
+		pretty := `{
+  "rules": [
+    {
+      "filter": {"prefix": "cache/"},
+      "hours": 6,
+      "status": "Enabled",
+      "id": "cache"
+    }
+  ],
+  "revision": "stale-local-revision",
+  "version": 1
+}`
+		client, rec := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodGet, pathContains: "/buckets/bfx/lifecycle/hourly", status: http.StatusOK, body: hourlyServerBody(hourlyRevisionA, `{"version":1,"rules":[]}`)},
+			requestRoute{method: http.MethodPut, pathContains: "/buckets/bfx/lifecycle/hourly", status: http.StatusOK, body: hourlyServerBody(hourlyRevisionB, hourlyDocA)},
+		)
+		h := newCRUDHarness(t, NewBucketLifecycleHourlyResource(), client)
+		resp := h.create(hourlyModel("bfx", pretty, ""))
+		requireNoDiagnostics(t, resp.Diagnostics)
+		rec.assertRequest(t, "PUT")
+		assertStateString(t, resp.State, path.Root("document"), pretty)
+		assertStateString(t, resp.State, path.Root("revision"), hourlyRevisionB)
+	})
+
+	t.Run("read keeps a semantically equal pretty state document", func(t *testing.T) {
+		pretty := `{
+  "revision": "old",
+  "rules": [],
+  "version": 1
+}`
+		client, rec := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodGet, status: http.StatusOK, body: hourlyServerBody(hourlyRevisionB, `{"version":1,"rules":[]}`)},
+		)
+		h := newCRUDHarness(t, NewBucketLifecycleHourlyResource(), client)
+		resp := h.read(hourlyModel("bfx", pretty, hourlyRevisionA))
+		requireNoDiagnostics(t, resp.Diagnostics)
+		rec.assertRequest(t, "GET")
+		assertStateString(t, resp.State, path.Root("document"), pretty)
+		assertStateString(t, resp.State, path.Root("revision"), hourlyRevisionB)
+	})
+
+	t.Run("create rejects invalid document before any request", func(t *testing.T) {
+		client, rec := routedClient(t)
+		h := newCRUDHarness(t, NewBucketLifecycleHourlyResource(), client)
+		plan := hourlyModel("bfx", `{"version":1,"rules":[],"extra":true}`, "")
+		resp := h.create(plan)
+		assertErrorDiagnostic(t, resp.Diagnostics, "Invalid hourly lifecycle document", "unsupported field")
+		rec.assertNoRequest(t, "GET")
+		h.assertNoPartialState(resp, plan)
+	})
+
+	t.Run("read rejects empty GET body and keeps state", func(t *testing.T) {
+		client, _ := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodGet, status: http.StatusOK, body: ""},
+		)
+		h := newCRUDHarness(t, NewBucketLifecycleHourlyResource(), client)
+		resp := h.read(hourlyModel("bfx", hourlyDocA, hourlyRevisionA))
+		assertDiagnosticDetail(t, resp.Diagnostics, "empty response body")
+		assertStatePresent(t, resp.State)
+	})
+
+	t.Run("read bare 404 is not treated as a missing bucket", func(t *testing.T) {
+		client, _ := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodGet, status: http.StatusNotFound, body: ""},
+		)
+		h := newCRUDHarness(t, NewBucketLifecycleHourlyResource(), client)
+		resp := h.read(hourlyModel("bfx", hourlyDocA, hourlyRevisionA))
+		assertErrorDiagnostic(t, resp.Diagnostics, "Error reading bucket hourly lifecycle configuration", "")
+		assertStatePresent(t, resp.State)
+	})
+
+	t.Run("delete bare 404 is an error not a silent success", func(t *testing.T) {
+		client, _ := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodPut, status: http.StatusNotFound, body: ""},
+		)
+		h := newCRUDHarness(t, NewBucketLifecycleHourlyResource(), client)
+		resp := h.delete(hourlyModel("bfx", hourlyDocA, hourlyRevisionA))
+		assertDiagnosticDetail(t, resp.Diagnostics, "/rustfs/admin/v4/buckets/{bucket}/lifecycle/hourly")
 	})
 
 	t.Run("create failure writes no state", func(t *testing.T) {
@@ -185,6 +283,53 @@ func TestBucketLifecycleHourlyResourceLifecyclePaths(t *testing.T) {
 		assertStateString(t, resp.State, path.Root("revision"), hourlyRevisionB)
 	})
 
+	t.Run("update stores pretty plan document verbatim", func(t *testing.T) {
+		pretty := `{
+  "rules": [{"id":"cache","status":"Enabled","hours":12,"filter":{"prefix":"cache/"}}],
+  "version": 1
+}`
+		client, _ := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodPut, status: http.StatusOK, body: hourlyServerBody(hourlyRevisionB, hourlyDocB)},
+		)
+		h := newCRUDHarness(t, NewBucketLifecycleHourlyResource(), client)
+		resp := h.update(hourlyModel("bfx", pretty, ""), hourlyModel("bfx", hourlyDocA, hourlyRevisionA))
+		requireNoDiagnostics(t, resp.Diagnostics)
+		assertStateString(t, resp.State, path.Root("document"), pretty)
+		assertStateString(t, resp.State, path.Root("revision"), hourlyRevisionB)
+	})
+
+	t.Run("update rejects invalid document before any request", func(t *testing.T) {
+		client, rec := routedClient(t)
+		h := newCRUDHarness(t, NewBucketLifecycleHourlyResource(), client)
+		resp := h.update(hourlyModel("bfx", `{"version":1,"rules":[],"extra":true}`, ""), hourlyModel("bfx", hourlyDocA, hourlyRevisionA))
+		assertErrorDiagnostic(t, resp.Diagnostics, "Invalid hourly lifecycle document", "unsupported field")
+		rec.assertNoRequest(t, "PUT")
+	})
+
+	t.Run("update with empty state revision reads the current revision first", func(t *testing.T) {
+		client, rec := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodGet, status: http.StatusOK, body: hourlyServerBody(hourlyRevisionA, hourlyDocA)},
+			requestRoute{method: http.MethodPut, status: http.StatusOK, body: hourlyServerBody(hourlyRevisionB, hourlyDocB)},
+		)
+		h := newCRUDHarness(t, NewBucketLifecycleHourlyResource(), client)
+		resp := h.update(hourlyModel("bfx", hourlyDocB, ""), hourlyModel("bfx", hourlyDocA, ""))
+		requireNoDiagnostics(t, resp.Diagnostics)
+		rec.assertRequest(t, "GET")
+		assertStateString(t, resp.State, path.Root("revision"), hourlyRevisionB)
+	})
+
+	t.Run("update with empty state revision surfaces read failure", func(t *testing.T) {
+		client, _ := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodGet, status: http.StatusForbidden, body: s3ErrorXML("AccessDenied", "nope")},
+		)
+		h := newCRUDHarness(t, NewBucketLifecycleHourlyResource(), client)
+		resp := h.update(hourlyModel("bfx", hourlyDocB, ""), hourlyModel("bfx", hourlyDocA, ""))
+		assertErrorDiagnostic(t, resp.Diagnostics, "Error updating bucket hourly lifecycle configuration", "AccessDenied")
+	})
+
 	t.Run("update conflict asks for refresh and keeps prior state", func(t *testing.T) {
 		client, _ := routedClient(t,
 			v110HealthinfoRoute("refs/tags/1.1.0"),
@@ -222,6 +367,29 @@ func TestBucketLifecycleHourlyResourceLifecyclePaths(t *testing.T) {
 		h := newCRUDHarness(t, NewBucketLifecycleHourlyResource(), client)
 		resp := h.delete(hourlyModel("bfx", hourlyDocA, hourlyRevisionA))
 		requireNoDiagnostics(t, resp.Diagnostics)
+	})
+
+	t.Run("delete with empty state revision reads the current revision first", func(t *testing.T) {
+		client, rec := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodGet, status: http.StatusOK, body: hourlyServerBody(hourlyRevisionA, hourlyDocA)},
+			requestRoute{method: http.MethodPut, status: http.StatusOK, body: hourlyServerBody(hourlyRevisionB, `{"version":1,"rules":[]}`)},
+		)
+		h := newCRUDHarness(t, NewBucketLifecycleHourlyResource(), client)
+		resp := h.delete(hourlyModel("bfx", hourlyDocA, ""))
+		requireNoDiagnostics(t, resp.Diagnostics)
+		rec.assertRequest(t, "GET")
+		rec.assertRequest(t, "PUT")
+	})
+
+	t.Run("delete with empty state revision surfaces read failure", func(t *testing.T) {
+		client, _ := routedClient(t,
+			v110HealthinfoRoute("refs/tags/1.1.0"),
+			requestRoute{method: http.MethodGet, status: http.StatusForbidden, body: s3ErrorXML("AccessDenied", "nope")},
+		)
+		h := newCRUDHarness(t, NewBucketLifecycleHourlyResource(), client)
+		resp := h.delete(hourlyModel("bfx", hourlyDocA, ""))
+		assertErrorDiagnostic(t, resp.Diagnostics, "Error clearing bucket hourly lifecycle configuration", "AccessDenied")
 	})
 
 	t.Run("delete conflict reports refresh", func(t *testing.T) {
@@ -289,6 +457,20 @@ func TestAccBucketLifecycleHourly(t *testing.T) {
 				ImportStateVerify:                    true,
 				ImportStateVerifyIdentifierAttribute: "bucket",
 			},
+			{
+				// A pretty-printed, reordered, revision-bearing document is
+				// semantically identical to the server's canonical document:
+				// apply keeps the configured text and the post-apply refresh
+				// must not produce a diff.
+				Config: testAccHourlyLifecycleConfig(name, hourlyDocBPretty),
+				Check: tfresource.ComposeTestCheckFunc(
+					tfresource.TestCheckResourceAttr(resourceName, "document", hourlyDocBPretty),
+					testAccCheckHourlyLifecycleOnServer(name, hourlyDocB),
+				),
+				ConfigPlanChecks: tfresource.ConfigPlanChecks{
+					PostApplyPreRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+			},
 		},
 	})
 }
@@ -301,9 +483,7 @@ resource "rustfs_bucket" "test" {
 
 resource "rustfs_bucket_lifecycle_hourly" "test" {
   bucket     = rustfs_bucket.test.name
-  document   = <<-JSON
-%s
-JSON
+  document   = %q
   depends_on = [rustfs_bucket.test]
 }
 `, bucket, document)
@@ -316,8 +496,8 @@ func testAccCheckHourlyLifecycleOnServer(bucket, wantDocument string) tfresource
 		if err != nil {
 			return fmt.Errorf("read hourly lifecycle: %w", err)
 		}
-		if got.Document != wantDocument {
-			return fmt.Errorf("document = %q, want %q", got.Document, wantDocument)
+		if !rustfs.BucketLifecycleHourlyDocumentsEqual(got.Document, wantDocument) {
+			return fmt.Errorf("document = %q, want semantically %q", got.Document, wantDocument)
 		}
 		return nil
 	}
@@ -332,9 +512,12 @@ func testAccCheckHourlyLifecycleDestroy(s *terraform.State) error {
 		bucket := rs.Primary.Attributes["bucket"]
 		got, err := client.GetBucketLifecycleHourly(context.Background(), bucket)
 		if err != nil {
-			continue
+			if rustfs.IsAPIErrorCode(err, "NoSuchBucket") {
+				continue
+			}
+			return fmt.Errorf("read hourly lifecycle for %s during destroy check: %w", bucket, err)
 		}
-		if strings.TrimSpace(got.Document) != `{"version":1,"rules":[]}` {
+		if !rustfs.BucketLifecycleHourlyDocumentsEqual(got.Document, `{"version":1,"rules":[]}`) {
 			return fmt.Errorf("hourly lifecycle for %s was not cleared: %q", bucket, got.Document)
 		}
 	}

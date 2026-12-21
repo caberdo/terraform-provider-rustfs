@@ -36,3 +36,12 @@ resource "rustfs_bucket_etag_algorithm" "cache" {
 ### Read-Only
 
 - `id` (String) The bucket name.
+
+## Import
+
+Import is supported using the following syntax:
+
+```shell
+# Import an existing bucket ETag algorithm override by bucket name.
+terraform import rustfs_bucket_etag_algorithm.cache my-bucket
+```

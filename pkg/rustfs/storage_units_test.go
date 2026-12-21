@@ -5,7 +5,9 @@ package rustfs
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -67,6 +69,71 @@ func TestStorageUnitsClient(t *testing.T) {
 		})
 		_, err := client.GetStorageUnits(context.Background())
 		v110AssertUnsupportedRoute(t, err, "GET/PUT /rustfs/admin/v3/storage-units")
+	})
+
+	t.Run("unmarshal accepts units alias and rejects invalid", func(t *testing.T) {
+		var alias StorageUnits
+		if err := json.Unmarshal([]byte(`{"units":"decimal","can_update":true}`), &alias); err != nil {
+			t.Fatalf("unmarshal alias: %v", err)
+		}
+		if alias.Units != "decimal" {
+			t.Errorf("units = %q, want decimal", alias.Units)
+		}
+		var mode StorageUnits
+		if err := json.Unmarshal([]byte(`{"mode":"binary"}`), &mode); err != nil {
+			t.Fatalf("unmarshal mode: %v", err)
+		}
+		if mode.Units != "binary" {
+			t.Errorf("units = %q, want binary", mode.Units)
+		}
+		if err := json.Unmarshal([]byte(`not-json`), &mode); err == nil {
+			t.Fatal("expected invalid JSON to fail")
+		}
+	})
+
+	t.Run("empty get body returns zero setting", func(t *testing.T) {
+		client, _ := v110NewVersionedAdmin(t, "refs/tags/1.1.0", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		got, err := client.GetStorageUnits(context.Background())
+		if err != nil || got.Units != "" {
+			t.Errorf("get = %+v err=%v", got, err)
+		}
+	})
+
+	t.Run("unmarshal method rejects invalid JSON directly", func(t *testing.T) {
+		var units StorageUnits
+		if err := units.UnmarshalJSON([]byte("not-json")); err == nil {
+			t.Fatal("expected UnmarshalJSON error")
+		}
+	})
+
+	t.Run("old server rejects set before PUT", func(t *testing.T) {
+		client, routed := v110NewVersionedAdmin(t, "refs/tags/1.0.7", nil)
+		if _, err := client.SetStorageUnits(context.Background(), "decimal"); err == nil || !IsUnsupportedFeature(err) {
+			t.Errorf("set error = %v", err)
+		}
+		if routed.Load() != 0 {
+			t.Errorf("route called on old server")
+		}
+	})
+
+	t.Run("set invalid response JSON is reported", func(t *testing.T) {
+		client, _ := v110NewVersionedAdmin(t, "refs/tags/1.1.0", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("not-json"))
+		})
+		if _, err := client.SetStorageUnits(context.Background(), "decimal"); err == nil || !strings.Contains(err.Error(), "decode storage units update") {
+			t.Fatalf("expected decode error, got %v", err)
+		}
+	})
+
+	t.Run("server failure is returned", func(t *testing.T) {
+		client, _ := v110NewVersionedAdmin(t, "refs/tags/1.1.0", func(w http.ResponseWriter, r *http.Request) {
+			v110WriteAdminError(w, http.StatusForbidden, "AccessDenied", "no config update")
+		})
+		if _, err := client.SetStorageUnits(context.Background(), "decimal"); err == nil || !strings.Contains(err.Error(), "AccessDenied") {
+			t.Fatalf("expected AccessDenied, got %v", err)
+		}
 	})
 
 	t.Run("old server is rejected before the route", func(t *testing.T) {

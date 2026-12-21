@@ -80,9 +80,10 @@ func (r *BucketLifecycleHourlyResource) Schema(_ context.Context, _ resource.Sch
 				Required: true,
 				Description: "Hourly lifecycle configuration as a JSON object with `version` and `rules`: " +
 					"`{\"version\":1,\"rules\":[{\"id\":\"runner-cache\",\"status\":\"Enabled\",\"hours\":6," +
-					"\"filter\":{\"prefix\":\"cache/\"}}]}`. The provider stores the canonical server document " +
-					"with `revision` removed, so copying a GET response including `revision` is accepted and " +
-					"the next plan compares the canonical form.",
+					"\"filter\":{\"prefix\":\"cache/\"}}]}`. Pretty-printed, reordered and revision-bearing " +
+					"documents are accepted; the configured document is stored as written while normalization " +
+					"(including stripping `revision`) is used for the request, and reads only replace state when " +
+					"the server document is semantically different.",
 			},
 			"revision": schema.StringAttribute{
 				Computed:    true,
@@ -127,22 +128,19 @@ func (r *BucketLifecycleHourlyResource) ValidateConfig(ctx context.Context, req 
 }
 
 func bucketLifecycleHourlyMissing(err error) bool {
-	if err == nil {
+	if err == nil || rustfs.IsUnsupportedFeature(err) {
 		return false
-	}
-	if rustfs.IsAPIErrorCode(err, "NoSuchBucket") {
-		return true
 	}
 	var apiErr *rustfs.APIError
-	if errors.As(err, &apiErr) && apiErr.StatusCode == 404 {
-		return true
-	}
-	// A CheckFeature version miss carries no APIError and must stay a
-	// capability diagnostic rather than look like a missing bucket.
-	if rustfs.IsUnsupportedFeature(err) {
+	if !errors.As(err, &apiErr) {
 		return false
 	}
-	return strings.Contains(err.Error(), "NoSuchBucket")
+	switch apiErr.Code {
+	case "NoSuchBucket", "NoSuchKey", "NotFound":
+	default:
+		return false
+	}
+	return apiErr.StatusCode == 404 || apiErr.StatusCode == 410
 }
 
 func bucketLifecycleHourlyConflict(err error) bool {
@@ -221,11 +219,9 @@ func (r *BucketLifecycleHourlyResource) Create(ctx context.Context, req resource
 	}
 
 	plan.Id = types.StringValue(bucket)
-	if written.Document != "" {
-		plan.Document = types.StringValue(written.Document)
-	} else {
-		plan.Document = types.StringValue(normalized)
-	}
+	// State keeps the configured document verbatim so pretty-printed,
+	// reordered or revision-bearing configuration never produces an
+	// inconsistent-result error after apply.
 	if written.Revision != "" {
 		plan.Revision = types.StringValue(written.Revision)
 	} else {
@@ -255,7 +251,9 @@ func (r *BucketLifecycleHourlyResource) Read(ctx context.Context, req resource.R
 		return
 	}
 	if current.Document != "" {
-		state.Document = types.StringValue(current.Document)
+		if !rustfs.BucketLifecycleHourlyDocumentsEqual(state.Document.ValueString(), current.Document) {
+			state.Document = types.StringValue(current.Document)
+		}
 	}
 	state.Revision = types.StringValue(current.Revision)
 	state.Id = types.StringValue(state.Bucket.ValueString())
@@ -311,11 +309,7 @@ func (r *BucketLifecycleHourlyResource) Update(ctx context.Context, req resource
 	}
 
 	plan.Id = types.StringValue(bucket)
-	if written.Document != "" {
-		plan.Document = types.StringValue(written.Document)
-	} else {
-		plan.Document = types.StringValue(normalized)
-	}
+	// Keep the configured document verbatim; normalized is only for transport.
 	if written.Revision != "" {
 		plan.Revision = types.StringValue(written.Revision)
 	} else {

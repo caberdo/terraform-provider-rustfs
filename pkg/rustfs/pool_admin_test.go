@@ -5,6 +5,7 @@ package rustfs
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"testing"
 )
@@ -243,4 +244,354 @@ func TestPoolAdminFeatureSpecs(t *testing.T) {
 			t.Errorf("%s spec = %+v", feature, spec)
 		}
 	}
+}
+
+func TestPoolAdminDecodeHelpers(t *testing.T) {
+	t.Run("decodeJSONObject validates object shape", func(t *testing.T) {
+		if _, err := decodeJSONObject([]byte(`{"a":1}`)); err != nil {
+			t.Fatalf("valid object failed: %v", err)
+		}
+		for name, raw := range map[string]string{
+			"empty":   "  ",
+			"null":    "null",
+			"array":   "[]",
+			"string":  `"x"`,
+			"invalid": "{",
+		} {
+			if _, err := decodeJSONObject([]byte(raw)); err == nil {
+				t.Errorf("%s: expected an error", name)
+			}
+		}
+	})
+
+	t.Run("rawStringFromValue handles strings and non-strings", func(t *testing.T) {
+		if got, ok := rawStringFromValue([]byte(`"maintenance"`)); !ok || got != "maintenance" {
+			t.Errorf("got = %q ok=%v", got, ok)
+		}
+		for _, raw := range []string{`null`, `123`, `{}`} {
+			if _, ok := rawStringFromValue([]byte(raw)); ok {
+				t.Errorf("raw %s unexpectedly decoded as string", raw)
+			}
+		}
+	})
+
+	t.Run("decodePoolList keyed map is sorted and handles nested/string values", func(t *testing.T) {
+		pools, err := decodePoolList([]byte(`{"/z":{"state":"normal"},"/a":"maintenance","/m":null}`), false)
+		if err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(pools) != 3 {
+			t.Fatalf("pools = %+v", pools)
+		}
+		if pools[0].Name != "/a" || pools[0].State != "maintenance" ||
+			pools[1].Name != "/m" || pools[1].State != "normal" ||
+			pools[2].Name != "/z" || pools[2].State != "normal" {
+			t.Errorf("pools = %+v", pools)
+		}
+	})
+
+	t.Run("decodePoolList array derives state from active flag and bool fields", func(t *testing.T) {
+		pools, err := decodePoolList([]byte(`[{"cmdLine":"/data"},{"name":"/other","maintenance":true},{"name":"/third","status":"ACTIVE"}]`), true)
+		if err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(pools) != 3 || pools[0].State != "maintenance" || pools[1].State != "maintenance" || pools[2].State != "maintenance" {
+			t.Errorf("pools = %+v", pools)
+		}
+		pools, err = decodePoolList([]byte(`[{"name":"/data","state":""}]`), false)
+		if err != nil || len(pools) != 1 || pools[0].State != "normal" {
+			t.Errorf("empty state pools = %+v err=%v", pools, err)
+		}
+	})
+
+	t.Run("decodePoolList invalid and empty shapes", func(t *testing.T) {
+		for _, raw := range []string{"", "null"} {
+			pools, err := decodePoolList([]byte(raw), false)
+			if err != nil || len(pools) != 0 {
+				t.Errorf("raw %q: pools=%+v err=%v", raw, pools, err)
+			}
+		}
+		if _, err := decodePoolList([]byte(`"bad"`), false); err == nil {
+			t.Error("expected an error for a scalar list")
+		}
+	})
+
+	t.Run("decodePoolMaintenanceStatus accepts top-level array and snake_case keys", func(t *testing.T) {
+		status, err := decodePoolMaintenanceStatus([]byte(`[{"name":"/data","state":"maintenance"}]`))
+		if err != nil || len(status.Pools) != 1 || status.Pools[0].State != "maintenance" {
+			t.Fatalf("array status = %+v err=%v", status, err)
+		}
+		status, err = decodePoolMaintenanceStatus([]byte(`{"maintenance_active":true,"entered_at":"2026-11-11T08:00:00Z","active_pools":null}`))
+		if err != nil || !status.Active || status.EnteredAt == nil || *status.EnteredAt != "2026-11-11T08:00:00Z" {
+			t.Fatalf("snake status = %+v err=%v", status, err)
+		}
+		status, err = decodePoolMaintenanceStatus([]byte(`{"pools":{"/b":{"state":"normal"},"/a":{"state":"maintenance"}}}`))
+		if err != nil || len(status.Pools) != 2 || status.Pools[0].Name != "/a" {
+			t.Fatalf("keyed status = %+v err=%v", status, err)
+		}
+	})
+
+	t.Run("decodePoolMaintenanceStatus rejects empty, null and invalid activePools", func(t *testing.T) {
+		for name, raw := range map[string]string{
+			"empty":        "",
+			"whitespace":   "  ",
+			"null":         "null",
+			"invalid json": "{",
+			"bad pools":    `{"activePools":"not-a-list"}`,
+		} {
+			if _, err := decodePoolMaintenanceStatus([]byte(raw)); err == nil {
+				t.Errorf("%s: expected an error", name)
+			}
+		}
+	})
+
+	t.Run("exceptionally tolerant per-pool decode ignores malformed explicit pools", func(t *testing.T) {
+		status, err := decodePoolMaintenanceStatus([]byte(`{"pools":"bad","activePools":[{"cmdLine":"/data"}]}`))
+		if err != nil {
+			t.Fatalf("status: %v", err)
+		}
+		if len(status.Pools) != 1 || status.Pools[0].Name != "/data" {
+			t.Errorf("pools = %+v", status.Pools)
+		}
+	})
+}
+
+func TestPoolAdminRawHelpersRejectWrongTypes(t *testing.T) {
+	object := map[string]json.RawMessage{
+		"string": json.RawMessage(`123`),
+		"bool":   json.RawMessage(`"yes"`),
+		"uint":   json.RawMessage(`-1`),
+		"int":    json.RawMessage(`"x"`),
+		"slice":  json.RawMessage(`{"a":1}`),
+	}
+	if _, ok := rawString(object, "string"); ok {
+		t.Error("rawString accepted a number")
+	}
+	if _, ok := rawBool(object, "bool"); ok {
+		t.Error("rawBool accepted a string")
+	}
+	if got := rawUint64(object, "uint"); got != 0 {
+		t.Errorf("rawUint64 = %d", got)
+	}
+	if got := rawInt(object, "int"); got != 0 {
+		t.Errorf("rawInt = %d", got)
+	}
+	if got := rawStringSlice(object, "slice"); got != nil {
+		t.Errorf("rawStringSlice = %v", got)
+	}
+}
+
+func TestPoolAdminAdditionalDecodeBranches(t *testing.T) {
+	if _, err := decodePoolMaintenanceStatus([]byte(`[123]`)); err == nil {
+		t.Error("expected invalid top-level array error")
+	}
+	pools, err := decodePoolList([]byte(`[{"name":"/data","maintenance":false}]`), true)
+	if err != nil || len(pools) != 1 || pools[0].State != "normal" {
+		t.Errorf("pools = %+v err=%v", pools, err)
+	}
+	report, err := decodePoolPreflightReport([]byte(`{"ready":true,"configCheck":"bad"}`))
+	if err != nil || report.ConfigCheck != nil || report.ConfigCheckValid != nil {
+		t.Errorf("report = %+v err=%v", report, err)
+	}
+}
+
+func TestPoolAdminDecodeReports(t *testing.T) {
+	t.Run("config check verdict fallback and empty/null errors", func(t *testing.T) {
+		report, err := decodePoolConfigCheckReport([]byte(`{"verdict":"pass","messages":["m"],"errors":[],"warnings":[]}`))
+		if err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if !report.Valid || report.Verdict != "pass" || len(report.Messages) != 1 {
+			t.Errorf("report = %+v", report)
+		}
+		report, err = decodePoolConfigCheckReport([]byte(`{"valid":false,"verdict":"invalid","checked_at":"t","can_exit_maintenance":true}`))
+		if err != nil || report.Valid || report.Verdict != "invalid" || report.CheckedAt != "t" || !report.CanExitMaintenance {
+			t.Errorf("report = %+v err=%v", report, err)
+		}
+		for _, raw := range []string{"", "null", "{", "[]"} {
+			if _, err := decodePoolConfigCheckReport([]byte(raw)); err == nil {
+				t.Errorf("raw %q: expected an error", raw)
+			}
+		}
+	})
+
+	t.Run("preflight decodes nested check and rejects malformed bodies", func(t *testing.T) {
+		report, err := decodePoolPreflightReport([]byte(`{"ready":true,"config_check":{"valid":true},"errors":["e"],"warnings":["w"],"summary":"s"}`))
+		if err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if !report.Ready || report.ConfigCheckValid == nil || !*report.ConfigCheckValid || report.ConfigCheck == nil {
+			t.Errorf("report = %+v", report)
+		}
+		report, err = decodePoolPreflightReport([]byte(`{"ready":false,"configCheck":null}`))
+		if err != nil || report.Ready || report.ConfigCheck != nil || report.ConfigCheckValid != nil {
+			t.Errorf("report = %+v err=%v", report, err)
+		}
+		for _, raw := range []string{"", "null", "{", "[]"} {
+			if _, err := decodePoolPreflightReport([]byte(raw)); err == nil {
+				t.Errorf("raw %q: expected an error", raw)
+			}
+		}
+	})
+
+	t.Run("reload result tolerates empty and rejects invalid", func(t *testing.T) {
+		result, err := decodePoolReloadResult(nil)
+		if err != nil || result.RawJSON != "" {
+			t.Errorf("result = %+v err=%v", result, err)
+		}
+		if _, err := decodePoolReloadResult([]byte(`{"reloaded":true,"maintenance_exited":true}`)); err != nil {
+			t.Fatalf("snake reload failed: %v", err)
+		}
+		if _, err := decodePoolReloadResult([]byte("{")); err == nil {
+			t.Error("expected invalid JSON error")
+		}
+	})
+
+	t.Run("marshalPoolRequest normalizes nil and rejects unmarshalable values", func(t *testing.T) {
+		body, err := marshalPoolRequest(nil)
+		if err != nil || string(body) != "{}" {
+			t.Errorf("nil body = %q err=%v", body, err)
+		}
+		var typedNil *PoolReloadRequest
+		body, err = marshalPoolRequest(typedNil)
+		if err != nil || string(body) != "{}" {
+			t.Errorf("typed nil body = %q err=%v", body, err)
+		}
+		if _, err := marshalPoolRequest(make(chan int)); err == nil {
+			t.Error("expected marshal error for a channel")
+		}
+	})
+}
+
+func TestPoolAdminClientEmptyResponses(t *testing.T) {
+	t.Run("status empty and null bodies fail explicitly", func(t *testing.T) {
+		for name, body := range map[string]string{"empty": "", "null": "null"} {
+			client, _ := v110NewVersionedAdmin(t, "refs/tags/1.1.0", func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(body))
+			})
+			if _, err := client.GetPoolMaintenanceStatus(context.Background()); err == nil {
+				t.Errorf("%s: expected an error", name)
+			}
+		}
+	})
+
+	t.Run("enter empty and null bodies fail explicitly", func(t *testing.T) {
+		for name, body := range map[string]string{"empty": "", "null": "null"} {
+			client, _ := v110NewVersionedAdmin(t, "refs/tags/1.1.0", func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(body))
+			})
+			if _, err := client.EnterPoolMaintenance(context.Background(), PoolMaintenanceEnterRequest{Mode: "expand"}); err == nil {
+				t.Errorf("%s: expected an error", name)
+			}
+		}
+	})
+
+	t.Run("exit and reload reject invalid JSON", func(t *testing.T) {
+		client, _ := v110NewVersionedAdmin(t, "refs/tags/1.1.0", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("{"))
+		})
+		if _, err := client.ExitPoolMaintenance(context.Background(), PoolMaintenanceExitRequest{}); err == nil {
+			t.Error("expected exit decode error")
+		}
+		if _, err := client.ReloadPools(context.Background(), PoolReloadRequest{}); err == nil {
+			t.Error("expected reload decode error")
+		}
+	})
+}
+
+func TestPoolAdminClientErrorBranches(t *testing.T) {
+	t.Run("reports and preflight return server failures", func(t *testing.T) {
+		for name, call := range map[string]func(RustfsAdmin) error{
+			"config check": func(c RustfsAdmin) error {
+				_, err := c.CheckPoolConfig(context.Background(), PoolConfigCheckRequest{})
+				return err
+			},
+			"preflight": func(c RustfsAdmin) error {
+				_, err := c.PreflightPoolReload(context.Background(), PoolConfigCheckRequest{})
+				return err
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				client, _ := v110NewVersionedAdmin(t, "refs/tags/1.1.0", func(w http.ResponseWriter, r *http.Request) {
+					v110WriteAdminError(w, http.StatusForbidden, "AccessDenied", "nope")
+				})
+				err := call(client)
+				if err == nil || IsUnsupportedFeature(err) || !IsAPIErrorCode(err, "AccessDenied") {
+					t.Fatalf("expected AccessDenied APIError, got %v", err)
+				}
+
+				client, _ = v110NewVersionedAdmin(t, "refs/tags/1.1.0", func(w http.ResponseWriter, r *http.Request) {
+					_, _ = w.Write([]byte("{"))
+				})
+				if err := call(client); err == nil {
+					t.Errorf("expected decode error")
+				}
+			})
+		}
+	})
+
+	t.Run("exit and reload return server failures", func(t *testing.T) {
+		client, _ := v110NewVersionedAdmin(t, "refs/tags/1.1.0", func(w http.ResponseWriter, r *http.Request) {
+			v110WriteAdminError(w, http.StatusForbidden, "AccessDenied", "nope")
+		})
+		if _, err := client.ExitPoolMaintenance(context.Background(), PoolMaintenanceExitRequest{}); err == nil || IsUnsupportedFeature(err) || !IsAPIErrorCode(err, "AccessDenied") {
+			t.Errorf("exit error = %v", err)
+		}
+		if _, err := client.ReloadPools(context.Background(), PoolReloadRequest{}); err == nil || IsUnsupportedFeature(err) || !IsAPIErrorCode(err, "AccessDenied") {
+			t.Errorf("reload error = %v", err)
+		}
+	})
+
+	t.Run("enter rejects old server before route", func(t *testing.T) {
+		client, routed := v110NewVersionedAdmin(t, "refs/tags/1.0.7", nil)
+		_, err := client.EnterPoolMaintenance(context.Background(), PoolMaintenanceEnterRequest{Mode: "expand"})
+		v110AssertUnsupportedRoute(t, err, "POST /rustfs/admin/v3/pools/maintenance/enter")
+		if routed.Load() != 0 {
+			t.Errorf("route called on old server")
+		}
+	})
+
+	t.Run("all report features reject old servers", func(t *testing.T) {
+		calls := map[Feature]func(RustfsAdmin) error{
+			FeaturePoolMaintenanceStatus: func(c RustfsAdmin) error {
+				_, err := c.GetPoolMaintenanceStatus(context.Background())
+				return err
+			},
+			FeaturePoolMaintenanceEnter: func(c RustfsAdmin) error {
+				_, err := c.EnterPoolMaintenance(context.Background(), PoolMaintenanceEnterRequest{Mode: "expand"})
+				return err
+			},
+			FeaturePoolMaintenanceExit: func(c RustfsAdmin) error {
+				_, err := c.ExitPoolMaintenance(context.Background(), PoolMaintenanceExitRequest{})
+				return err
+			},
+			FeaturePoolConfigCheck: func(c RustfsAdmin) error {
+				_, err := c.CheckPoolConfig(context.Background(), PoolConfigCheckRequest{})
+				return err
+			},
+			FeaturePoolPreflight: func(c RustfsAdmin) error {
+				_, err := c.PreflightPoolReload(context.Background(), PoolConfigCheckRequest{})
+				return err
+			},
+			FeaturePoolsReload: func(c RustfsAdmin) error {
+				_, err := c.ReloadPools(context.Background(), PoolReloadRequest{})
+				return err
+			},
+		}
+		for feature, call := range calls {
+			t.Run(string(feature), func(t *testing.T) {
+				client, routed := v110NewVersionedAdmin(t, "refs/tags/1.0.7", nil)
+				err := call(client)
+				if err == nil || !IsUnsupportedFeature(err) {
+					t.Fatalf("expected unsupported feature, got %v", err)
+				}
+				if routed.Load() != 0 {
+					t.Errorf("route called on old server")
+				}
+			})
+		}
+	})
 }

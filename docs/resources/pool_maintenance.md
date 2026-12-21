@@ -37,3 +37,12 @@ resource "rustfs_pool_maintenance" "prepare_expand" {
 ### Read-Only
 
 - `id` (String) The tracked pool name.
+
+## Import
+
+Import is supported using the following syntax:
+
+```shell
+# Import the maintenance resource for a storage pool by its pool command line.
+terraform import rustfs_pool_maintenance.prepare_expand /data
+```

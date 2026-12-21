@@ -89,44 +89,64 @@ func NormalizeBucketLifecycleHourlyDocument(document string) (string, error) {
 	return string(canonical), nil
 }
 
+// canonicalHourlyLifecycleJSON renders a normalized document with recursively
+// sorted object keys and compact whitespace, so pretty-printed, reordered and
+// revision-bearing documents compare semantically.
+func canonicalHourlyLifecycleJSON(document string) (string, error) {
+	normalized, err := NormalizeBucketLifecycleHourlyDocument(document)
+	if err != nil {
+		return "", err
+	}
+	decoder := json.NewDecoder(strings.NewReader(normalized))
+	decoder.UseNumber()
+	var value map[string]any
+	if err := decoder.Decode(&value); err != nil {
+		return "", err
+	}
+	canonical, err := json.Marshal(value)
+	if err != nil {
+		return "", err
+	}
+	return string(canonical), nil
+}
+
+// BucketLifecycleHourlyDocumentsEqual reports whether two hourly lifecycle
+// documents describe the same configuration. It ignores formatting, key order,
+// and a server-managed revision field.
+func BucketLifecycleHourlyDocumentsEqual(left, right string) bool {
+	canonicalLeft, errLeft := canonicalHourlyLifecycleJSON(left)
+	canonicalRight, errRight := canonicalHourlyLifecycleJSON(right)
+	return errLeft == nil && errRight == nil && canonicalLeft == canonicalRight
+}
+
 func decodeBucketLifecycleHourly(raw []byte, responseHeaders http.Header, bucket string) (BucketLifecycleHourly, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return BucketLifecycleHourly{}, fmt.Errorf("hourly lifecycle configuration from %s: empty response body", bucket)
+	}
+
 	configuration := BucketLifecycleHourly{RawJSON: string(raw)}
-	if len(bytes.TrimSpace(raw)) > 0 {
-		var wire struct {
-			Version  uint32          `json:"version"`
-			Revision string          `json:"revision"`
-			Rules    json.RawMessage `json:"rules"`
-		}
-		if err := json.Unmarshal(raw, &wire); err != nil {
-			return BucketLifecycleHourly{}, fmt.Errorf("decode hourly lifecycle configuration: %w", err)
-		}
-		configuration.Version = wire.Version
-		configuration.Rules = wire.Rules
-		configuration.Revision = wire.Revision
+	var wire struct {
+		Version  uint32          `json:"version"`
+		Revision string          `json:"revision"`
+		Rules    json.RawMessage `json:"rules"`
 	}
+	if err := json.Unmarshal(trimmed, &wire); err != nil {
+		return BucketLifecycleHourly{}, fmt.Errorf("decode hourly lifecycle configuration: %w", err)
+	}
+	configuration.Version = wire.Version
+	configuration.Rules = wire.Rules
+	configuration.Revision = wire.Revision
 	if configuration.Revision == "" && responseHeaders != nil {
-		if etag := responseHeaders.Get("ETag"); etag != "" {
-			configuration.Revision = strings.Trim(strings.TrimSpace(etag), `"`)
+		if etag := bytes.TrimSpace([]byte(responseHeaders.Get("ETag"))); len(etag) > 0 {
+			configuration.Revision = strings.Trim(string(etag), `"`)
 		}
 	}
-	if configuration.Revision == "" && len(bytes.TrimSpace(raw)) > 0 {
-		var fields map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &fields); err == nil {
-			if revision, ok := fields["revision"]; ok {
-				var value string
-				if json.Unmarshal(revision, &value) == nil {
-					configuration.Revision = value
-				}
-			}
-		}
+	document, err := NormalizeBucketLifecycleHourlyDocument(string(trimmed))
+	if err != nil {
+		return BucketLifecycleHourly{}, fmt.Errorf("hourly lifecycle configuration from %s: %w", bucket, err)
 	}
-	if len(bytes.TrimSpace(raw)) > 0 {
-		document, err := NormalizeBucketLifecycleHourlyDocument(string(raw))
-		if err != nil {
-			return BucketLifecycleHourly{}, fmt.Errorf("hourly lifecycle configuration from %s: %w", bucket, err)
-		}
-		configuration.Document = document
-	}
+	configuration.Document = document
 	return configuration, nil
 }
 
@@ -155,7 +175,11 @@ func (c *RustfsAdmin) GetBucketLifecycleHourly(ctx context.Context, bucket strin
 	if status < 200 || status > 299 {
 		return BucketLifecycleHourly{}, fmt.Errorf("read bucket hourly lifecycle configuration: unexpected status %d", status)
 	}
-	return decodeBucketLifecycleHourly(body, headers, bucket)
+	configuration, err := decodeBucketLifecycleHourly(body, headers, bucket)
+	if err != nil {
+		return BucketLifecycleHourly{}, fmt.Errorf("read bucket hourly lifecycle configuration: %w", err)
+	}
+	return configuration, nil
 }
 
 // PutBucketLifecycleHourly replaces the hourly configuration with PUT
@@ -198,18 +222,44 @@ func (c *RustfsAdmin) PutBucketLifecycleHourly(ctx context.Context, bucket, revi
 		return BucketLifecycleHourly{}, fmt.Errorf("write bucket hourly lifecycle configuration: unexpected status %d", status)
 	}
 	if len(bytes.TrimSpace(body)) == 0 {
-		return BucketLifecycleHourly{
-			Version:  1,
-			Revision: strings.Trim(strings.TrimSpace(revision), `"`),
-			Document: normalized,
-		}, nil
+		// An empty write response carries no new revision. Never reuse the old
+		// If-Match value: read the configuration back and take the revision the
+		// server now reports, or fail explicitly when that read is not possible.
+		readBack, readErr := c.GetBucketLifecycleHourly(ctx, bucket)
+		if readErr != nil {
+			return BucketLifecycleHourly{}, fmt.Errorf(
+				"write bucket hourly lifecycle configuration: server returned an empty response body and reading the configuration back failed: %w",
+				readErr,
+			)
+		}
+		if readBack.Revision == "" {
+			return BucketLifecycleHourly{}, errors.New(
+				"write bucket hourly lifecycle configuration: server returned an empty response body and the subsequent read reported no revision",
+			)
+		}
+		return readBack, nil
 	}
 	written, err := decodeBucketLifecycleHourly(body, responseHeaders, bucket)
 	if err != nil {
 		return BucketLifecycleHourly{}, err
 	}
 	if written.Revision == "" {
-		written.Revision = strings.Trim(strings.TrimSpace(revision), `"`)
+		readBack, readErr := c.GetBucketLifecycleHourly(ctx, bucket)
+		if readErr != nil {
+			return BucketLifecycleHourly{}, fmt.Errorf(
+				"write bucket hourly lifecycle configuration: the server response carried no revision and reading the configuration back failed: %w",
+				readErr,
+			)
+		}
+		written.Revision = readBack.Revision
+		if written.Document == "" {
+			written.Document = readBack.Document
+		}
+		if written.Revision == "" {
+			return BucketLifecycleHourly{}, errors.New(
+				"write bucket hourly lifecycle configuration: the server response carried no revision and the subsequent read reported none",
+			)
+		}
 	}
 	if written.Document == "" {
 		written.Document = normalized

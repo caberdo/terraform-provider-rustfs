@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -203,9 +205,19 @@ func jsonLookup(object map[string]json.RawMessage, keys ...string) (json.RawMess
 }
 
 func decodeJSONObject(raw []byte) (map[string]json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, errors.New("empty JSON body")
+	}
+	if trimmed[0] != '{' {
+		return nil, fmt.Errorf("expected JSON object, got %q", string(trimmed))
+	}
 	var object map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &object); err != nil {
+	if err := json.Unmarshal(trimmed, &object); err != nil {
 		return nil, err
+	}
+	if object == nil {
+		return nil, errors.New("expected JSON object, got null")
 	}
 	return object, nil
 }
@@ -374,20 +386,27 @@ func decodePoolList(raw []byte, active bool) ([]PoolMaintenancePool, error) {
 	var objects []map[string]json.RawMessage
 	if err := json.Unmarshal(trimmed, &objects); err != nil {
 		// Also accept an object keyed by pool name, used by some probe shapes:
-		// {"pools":{"/data":{"state":"maintenance"}}}.
+		// {"pools":{"/data":{"state":"maintenance"}}}. Sort the keys so the
+		// normalized pool list is deterministic.
 		var keyed map[string]json.RawMessage
 		if objectErr := json.Unmarshal(trimmed, &keyed); objectErr != nil {
 			return nil, err
 		}
-		for name, value := range keyed {
-			entry := map[string]json.RawMessage{"name": json.RawMessage(strconvQuote(name))}
+		names := make([]string, 0, len(keyed))
+		for name := range keyed {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			value := keyed[name]
+			entry := map[string]json.RawMessage{"name": json.RawMessage(strconv.Quote(name))}
 			var nested map[string]json.RawMessage
 			if json.Unmarshal(value, &nested) == nil {
 				for key, nestedValue := range nested {
 					entry[key] = nestedValue
 				}
 			} else if state, ok := rawStringFromValue(value); ok {
-				entry["state"] = json.RawMessage(strconvQuote(state))
+				entry["state"] = json.RawMessage(strconv.Quote(state))
 			}
 			objects = append(objects, entry)
 		}
@@ -423,14 +442,13 @@ func decodePoolList(raw []byte, active bool) ([]PoolMaintenancePool, error) {
 	return pools, nil
 }
 
-func strconvQuote(value string) string {
-	encoded, _ := json.Marshal(value)
-	return string(encoded)
-}
-
 func rawStringFromValue(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return "", false
+	}
 	var value string
-	if err := json.Unmarshal(raw, &value); err != nil {
+	if err := json.Unmarshal(trimmed, &value); err != nil {
 		return "", false
 	}
 	return value, true
