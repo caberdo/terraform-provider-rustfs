@@ -621,17 +621,23 @@ func TestNotificationTargetResourceLifecyclePaths(t *testing.T) {
 		{
 			// A reset of a target that is already gone is 200 OK, so a
 			// repeated destroy stays a no-op instead of failing the apply.
-			name:   "already removed target is not an error",
-			routes: []requestRoute{{method: http.MethodDelete, pathContains: "/reset", status: http.StatusOK}},
+			name: "already removed target is not an error",
+			routes: []requestRoute{
+				{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.0.5"}`},
+				{method: http.MethodDelete, pathContains: "/reset", status: http.StatusOK},
+			},
 		},
 		{
 			// A disabled notify module is a real server error, not a missing
 			// target, and must reach the user.
 			name: "real server error is reported",
-			routes: []requestRoute{{
-				method: http.MethodDelete, pathContains: "/reset", status: http.StatusBadRequest,
-				body: s3ErrorXML("InvalidRequest", "notify module is disabled; enable the notify module first"),
-			}},
+			routes: []requestRoute{
+				{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.0.5"}`},
+				{
+					method: http.MethodDelete, pathContains: "/reset", status: http.StatusBadRequest,
+					body: s3ErrorXML("InvalidRequest", "notify module is disabled; enable the notify module first"),
+				},
+			},
 			wantSummary: "Error resetting notification target",
 			wantDetail:  "Could not reset notification target, unexpected error: ",
 		},
@@ -712,5 +718,42 @@ func TestNotificationTargetResourceLifecyclePaths(t *testing.T) {
 		resp := h.configure("not-a-client")
 
 		assertErrorDiagnostic(t, resp.Diagnostics, "Unexpected Resource Configure Type", "Expected *AllClient, got: string.")
+	})
+}
+
+func TestNotificationTargetResourceCanonicalDelete(t *testing.T) {
+	t.Parallel()
+
+	t.Run("1.1.0 uses the canonical delete without the reset alias", func(t *testing.T) {
+		client, rec := routedClient(t,
+			requestRoute{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.1.0"}`},
+			requestRoute{method: http.MethodDelete, pathContains: "/target/notify_webhook/tf-test", status: http.StatusOK},
+		)
+		h := newCRUDHarness(t, NewNotificationTargetResource(), client)
+
+		resp := h.delete(&notificationTargetResourceModel{
+			TargetType: types.StringValue("notify_webhook"),
+			TargetName: types.StringValue("tf-test"),
+		})
+
+		requireNoDiagnostics(t, resp.Diagnostics)
+		rec.assertRequest(t, "DELETE /rustfs/admin/v3/target/notify_webhook/tf-test")
+		rec.assertNoRequest(t, "/reset")
+	})
+
+	t.Run("1.0.x falls back to the legacy reset route", func(t *testing.T) {
+		client, rec := routedClient(t,
+			requestRoute{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.0.5"}`},
+			requestRoute{method: http.MethodDelete, pathContains: "/reset", status: http.StatusOK},
+		)
+		h := newCRUDHarness(t, NewNotificationTargetResource(), client)
+
+		resp := h.delete(&notificationTargetResourceModel{
+			TargetType: types.StringValue("notify_webhook"),
+			TargetName: types.StringValue("tf-test"),
+		})
+
+		requireNoDiagnostics(t, resp.Diagnostics)
+		rec.assertRequest(t, "DELETE /rustfs/admin/v3/target/notify_webhook/tf-test/reset")
 	})
 }

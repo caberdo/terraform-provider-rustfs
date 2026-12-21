@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/caberdo/terraform-provider-rustfs/pkg/rustfs"
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -309,8 +310,31 @@ func (r *BucketNotificationResource) Delete(ctx context.Context, req resource.De
 		return
 	}
 
+	bucket := data.Bucket.ValueString()
+	if serverSupportsFeature(ctx, &r.client.RustClient, rustfs.FeatureBucketNotificationDelete) {
+		// RustFS 1.1.0 added a configuration-only DELETE that leaves the
+		// bucket and its objects untouched. It is idempotent when the
+		// configuration or the bucket is already gone.
+		err := r.client.RustClient.DeleteBucketNotificationConfig(ctx, bucket)
+		if err == nil {
+			return
+		}
+		if !rustfs.IsUnsupportedFeature(err) {
+			if isNotificationNotFound(err) {
+				return
+			}
+			resp.Diagnostics.AddError(
+				"Error removing bucket notification",
+				"Could not remove bucket notification: "+err.Error(),
+			)
+			return
+		}
+		// An unconfirmed route falls through to the empty-PUT fallback,
+		// which every supported release accepts.
+	}
+
 	input := &s3.PutBucketNotificationConfigurationInput{
-		Bucket:                    aws.String(data.Bucket.ValueString()),
+		Bucket:                    aws.String(bucket),
 		NotificationConfiguration: &s3types.NotificationConfiguration{},
 	}
 	if v := data.ExpectedBucketOwner.ValueString(); v != "" {

@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/caberdo/terraform-provider-rustfs/pkg/rustfs"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -333,8 +334,29 @@ func (r *bucketLoggingResource) Delete(ctx context.Context, req resource.DeleteR
 		return
 	}
 
-	// An empty status document is S3's way of disabling logging. A bucket that
-	// is already gone is the goal state as well.
+	bucket := data.Bucket.ValueString()
+	if serverSupportsFeature(ctx, &r.client.RustClient, rustfs.FeatureBucketLoggingDelete) {
+		// RustFS 1.1.0 added a configuration-only DELETE that disables logging
+		// without touching the bucket or its objects.
+		err := r.client.RustClient.DeleteBucketLoggingConfig(ctx, bucket)
+		if err == nil {
+			return
+		}
+		if !rustfs.IsUnsupportedFeature(err) {
+			if isBucketSubresourceAbsent(err) {
+				return
+			}
+			resp.Diagnostics.AddError(
+				"Error deleting bucket logging configuration",
+				"Could not disable access logging: "+err.Error(),
+			)
+			return
+		}
+	}
+
+	// An empty status document is S3's way of disabling logging, and an older
+	// server only exposes that path. A bucket that is already gone is the
+	// goal state as well.
 	if err := r.put(ctx, data, &s3types.BucketLoggingStatus{}); err != nil {
 		if isBucketSubresourceAbsent(err) {
 			return

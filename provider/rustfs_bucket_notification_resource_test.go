@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -400,16 +401,25 @@ func TestBucketNotificationResourceLifecyclePaths(t *testing.T) {
 		wantServer string
 	}{
 		{
-			name:   "absent notification configuration is not an error",
-			routes: []requestRoute{{method: http.MethodPut, status: http.StatusNotFound, body: s3ErrorXML("NoSuchConfiguration", "The notification configuration does not exist")}},
+			name: "absent notification configuration is not an error",
+			routes: []requestRoute{
+				{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.0.5"}`},
+				{method: http.MethodPut, status: http.StatusNotFound, body: s3ErrorXML("NoSuchConfiguration", "The notification configuration does not exist")},
+			},
 		},
 		{
-			name:   "missing bucket is not an error",
-			routes: []requestRoute{{method: http.MethodPut, status: http.StatusNotFound, body: s3ErrorXML("NoSuchBucket", "The specified bucket does not exist")}},
+			name: "missing bucket is not an error",
+			routes: []requestRoute{
+				{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.0.5"}`},
+				{method: http.MethodPut, status: http.StatusNotFound, body: s3ErrorXML("NoSuchBucket", "The specified bucket does not exist")},
+			},
 		},
 		{
-			name:       "real server error is reported",
-			routes:     []requestRoute{{method: http.MethodPut, status: http.StatusForbidden, body: s3ErrorXML("AccessDenied", "access denied")}},
+			name: "real server error is reported",
+			routes: []requestRoute{
+				{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.0.5"}`},
+				{method: http.MethodPut, status: http.StatusForbidden, body: s3ErrorXML("AccessDenied", "access denied")},
+			},
 			wantTitle:  "Error removing bucket notification",
 			wantDetail: "Could not remove bucket notification: ",
 			wantServer: "access denied",
@@ -503,5 +513,69 @@ func TestBucketNotificationResourceLifecyclePaths(t *testing.T) {
 		resp := h.configure("not-a-client")
 
 		assertErrorDiagnostic(t, resp.Diagnostics, "Unexpected Resource Configure Type", "Expected *AllClient, got: string.")
+	})
+}
+
+func TestBucketNotificationResourceCanonicalDelete(t *testing.T) {
+	t.Parallel()
+
+	t.Run("1.1.0 uses DELETE ?notification instead of the empty PUT", func(t *testing.T) {
+		client, rec := routedClient(t,
+			requestRoute{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.1.0"}`},
+			requestRoute{method: http.MethodDelete, status: http.StatusNoContent},
+		)
+		h := newCRUDHarness(t, NewBucketNotificationResource(), client)
+
+		resp := h.delete(&bucketNotificationResourceModel{Bucket: types.StringValue("tf-test")})
+
+		requireNoDiagnostics(t, resp.Diagnostics)
+		rec.assertRequest(t, "DELETE ")
+		rec.assertNoRequest(t, "PUT ")
+	})
+
+	t.Run("1.1.0 canonical delete sends the notification query", func(t *testing.T) {
+		var gotMethod, gotPath, gotQuery string
+		client := httptestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/rustfs/admin/v3/healthinfo" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"version":"refs/tags/1.1.0"}`))
+				return
+			}
+			gotMethod, gotPath, gotQuery = r.Method, r.URL.EscapedPath(), r.URL.RawQuery
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		h := newCRUDHarness(t, NewBucketNotificationResource(), client)
+
+		resp := h.delete(&bucketNotificationResourceModel{Bucket: types.StringValue("tf-test")})
+
+		requireNoDiagnostics(t, resp.Diagnostics)
+		if gotMethod != http.MethodDelete || gotPath != "/tf-test" || !strings.Contains(gotQuery, "notification") {
+			t.Errorf("request = %s %s?%s, want DELETE /tf-test with notification query", gotMethod, gotPath, gotQuery)
+		}
+	})
+
+	t.Run("1.1.0 canonical delete tolerates a missing bucket", func(t *testing.T) {
+		client, rec := routedClient(t,
+			requestRoute{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.1.0"}`},
+			requestRoute{method: http.MethodDelete, status: http.StatusNotFound, body: s3ErrorXML("NoSuchBucket", "gone")},
+		)
+		h := newCRUDHarness(t, NewBucketNotificationResource(), client)
+
+		resp := h.delete(&bucketNotificationResourceModel{Bucket: types.StringValue("tf-test")})
+
+		requireNoDiagnostics(t, resp.Diagnostics)
+		rec.assertNoRequest(t, "PUT ")
+	})
+
+	t.Run("1.1.0 canonical delete reports a real server error", func(t *testing.T) {
+		client, _ := routedClient(t,
+			requestRoute{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.1.0"}`},
+			requestRoute{method: http.MethodDelete, status: http.StatusForbidden, body: s3ErrorXML("AccessDenied", "no delete")},
+		)
+		h := newCRUDHarness(t, NewBucketNotificationResource(), client)
+
+		resp := h.delete(&bucketNotificationResourceModel{Bucket: types.StringValue("tf-test")})
+
+		assertErrorDiagnostic(t, resp.Diagnostics, "Error removing bucket notification", "no delete")
 	})
 }
