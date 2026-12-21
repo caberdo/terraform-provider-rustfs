@@ -57,9 +57,9 @@ func (d *vectorIndexesDataSource) Schema(_ context.Context, _ datasource.SchemaR
 		MarkdownDescription: "List every S3 Vectors index in one vector bucket of a RustFS 1.1.0 " +
 			"deployment, sorted by index name. The provider follows `nextToken` across every page so " +
 			"the result never depends on server list ordering.\n\n" +
-			"Index calls are signed with the `s3vectors` service and the deployment region (default " +
-			"`us-east-1`, overridable with `RUSTFS_REGION`). Reading requires RustFS 1.1.0 or later; an " +
-			"older server fails with a version-aware diagnostic before any request is sent.",
+			vectorRegionDocumentation + "\n\n" +
+			"Reading requires RustFS 1.1.0 or later; an older server fails with a version-aware " +
+			"diagnostic before any request is sent.",
 		Attributes: map[string]schema.Attribute{
 			"vector_bucket": schema.StringAttribute{
 				Required:    true,

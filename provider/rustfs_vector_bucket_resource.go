@@ -46,9 +46,8 @@ func (r *vectorBucketResource) Schema(_ context.Context, _ resource.SchemaReques
 	resp.Schema = schema.Schema{
 		Description: "Manage a RustFS S3 Vectors vector bucket",
 		MarkdownDescription: "Manage an S3 Vectors vector bucket in RustFS 1.1.0 or later.\n\n" +
-			"Vector bucket calls are signed with the `s3vectors` service and the deployment region " +
-			"(default `us-east-1`, overridable with `RUSTFS_REGION`); the admin client's `us-east-01` " +
-			"scope is never used. Creating or reading a vector bucket needs RustFS 1.1.0 or later; " +
+			vectorRegionDocumentation + "\n\n" +
+			"Creating or reading a vector bucket needs RustFS 1.1.0 or later; " +
 			"an older server fails with a version-aware diagnostic before any request is sent.\n\n" +
 			"Destroying this resource deletes the vector bucket. RustFS refuses the delete with " +
 			"`409 ConflictException` while indexes or vectors are still awaiting maintenance " +

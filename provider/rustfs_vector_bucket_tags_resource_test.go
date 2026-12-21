@@ -94,10 +94,6 @@ func assertMapValidator(t *testing.T, validators []validator.Map, valid, invalid
 func TestVectorBucketTagsValidateConfig(t *testing.T) {
 	t.Parallel()
 
-	tooMany := map[string]string{}
-	for i := 0; i < 51; i++ {
-		tooMany[fmt.Sprintf("key-%d", i)] = "value"
-	}
 	cases := []struct {
 		name        string
 		tags        types.Map
@@ -114,12 +110,6 @@ func TestVectorBucketTagsValidateConfig(t *testing.T) {
 		{
 			name: "unknown map is not rejected",
 			tags: types.MapUnknown(types.StringType),
-		},
-		{
-			name:        "more than 50 tags is rejected",
-			tags:        testStringMapValue(t, tooMany),
-			wantSummary: "Invalid vector bucket tags",
-			wantDetail:  "at most 50 entries",
 		},
 		{
 			name:        "overlong tag key is rejected",

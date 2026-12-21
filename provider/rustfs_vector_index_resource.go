@@ -81,9 +81,9 @@ func (r *vectorIndexResource) Schema(_ context.Context, _ resource.SchemaRequest
 	resp.Schema = schema.Schema{
 		Description: "Manage a RustFS S3 Vectors index",
 		MarkdownDescription: "Manage an S3 Vectors index in a RustFS 1.1.0 or later vector bucket.\n\n" +
-			"Index calls are signed with the `s3vectors` service and the deployment region (default " +
-			"`us-east-1`, overridable with `RUSTFS_REGION`). Indices require RustFS 1.1.0 or later; an " +
-			"older server fails with a version-aware diagnostic before any request is sent.\n\n" +
+			vectorRegionDocumentation + "\n\n" +
+			"Indices require RustFS 1.1.0 or later; an older server fails with a version-aware " +
+			"diagnostic before any request is sent.\n\n" +
 			"Every configurable attribute carries `RequiresReplace`: RustFS's `CreateIndex` takes the " +
 			"whole configuration and this provider does not manage the deferred update operations " +
 			"(`UpdateIndexMode`, `UpdateMetadataConfiguration`), so changing any of them creates a new " +
@@ -154,8 +154,10 @@ func (r *vectorIndexResource) Schema(_ context.Context, _ resource.SchemaRequest
 				Computed: true,
 				Description: "Metadata configuration fixed at index creation. RustFS returns this block " +
 					"only when at least one metadata key or text-search field is configured; configured " +
-					"fields are preserved in state if the server omits or normalizes them. Changing it " +
-					"forces a new index.",
+					"fields are preserved in state if the server omits or normalizes them. This attribute " +
+					"is Optional+Computed: omitting the block from configuration preserves the prior state " +
+					"(or the server-reported block) instead of clearing it, so removal does not plan a " +
+					"replacement. Changing a configured field forces a new index.",
 				PlanModifiers: []planmodifier.Object{
 					objectplanmodifier.UseStateForUnknown(),
 					objectplanmodifier.RequiresReplace(),
@@ -186,7 +188,9 @@ func (r *vectorIndexResource) Schema(_ context.Context, _ resource.SchemaRequest
 									Optional: true,
 									Computed: true,
 									Description: "Optional analyzer language: en, fr, es, pt, it, de, nl, zh, ja or ko. " +
-										"When omitted, the server-reported or configured value is preserved.",
+										"This attribute is Optional+Computed: omitting language preserves the prior " +
+										"state or server-reported language rather than clearing it; changing a " +
+										"configured language forces a new index.",
 									Validators: []validator.String{
 										stringvalidator.OneOf(vectorTextSearchLanguages...),
 									},
@@ -210,10 +214,13 @@ func (r *vectorIndexResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"encryption_configuration": schema.SingleNestedAttribute{
 				Optional: true,
 				Computed: true,
-				Description: "Server-side encryption of the index. When omitted the index inherits the " +
-					"vector bucket encryption and the server reports the effective configuration; " +
-					"unencrypted indexes omit it. Configured values are preserved in state if the server " +
-					"omits the block or fields. Changing it forces a new index.",
+				Description: "Server-side encryption of the index. When omitted at creation the index " +
+					"inherits the vector bucket encryption and the server reports the effective " +
+					"configuration; unencrypted indexes omit it. Configured values are preserved in state " +
+					"if the server omits the block or fields. This attribute is Optional+Computed: removing " +
+					"the block from configuration preserves the prior state (or the server-reported " +
+					"effective configuration) instead of clearing it; changing a configured value forces " +
+					"a new index.",
 				PlanModifiers: []planmodifier.Object{
 					objectplanmodifier.UseStateForUnknown(),
 					objectplanmodifier.RequiresReplace(),

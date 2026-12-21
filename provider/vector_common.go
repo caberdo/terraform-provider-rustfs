@@ -15,6 +15,16 @@ import (
 // cannot be a valid RustFS region name.
 const maxVectorSigningRegionLength = 63
 
+// vectorRegionDocumentation is the shared schema-docs note for the S3 Vectors
+// signing region so every resource and data source explains RUSTFS_REGION the
+// same way.
+const vectorRegionDocumentation = "S3 Vectors calls are signed with the `s3vectors` service in the deployment region. " +
+	"The region comes from `RUSTFS_REGION` (default `us-east-1`); when `RUSTFS_REGION` is a " +
+	"comma-separated list, the first entry is used, and invalid values fall back to `us-east-1`. " +
+	"The signing region must match the region the RustFS server is configured with, or the " +
+	"`s3vectors` gateway rejects the request. The admin client's historical `us-east-01` scope " +
+	"is never reused."
+
 // vectorServiceRegion is the SigV4 signing region for S3 Vectors calls. RustFS
 // defaults RUSTFS_REGION to us-east-1, and the 1.1.0 s3vectors gateway rejects
 // a credential scope whose region differs from the server region. The admin

@@ -112,25 +112,24 @@ func TestVectorBucketPolicyValidateConfig(t *testing.T) {
 func TestVectorBucketPolicyResourceLifecyclePaths(t *testing.T) {
 	t.Parallel()
 
-	t.Run("create: stores the server-returned policy document and sets id", func(t *testing.T) {
-		serverPolicy := `{"Statement":[],"Version":"2012-10-17"}`
+	t.Run("create: stores the configured policy document and sets id", func(t *testing.T) {
 		client, recorder := routedClient(t, vectorRoutes(
 			vectorRoute(http.MethodPost, "/PutVectorBucketPolicy", http.StatusOK, ""),
-			vectorRoute(http.MethodPost, "/GetVectorBucketPolicy", http.StatusOK, vectorPolicyResponse(serverPolicy)),
 		)...)
 		h := newCRUDHarness(t, NewVectorBucketPolicyResource(), client)
+		plan := vectorPolicyCreatePlan(testVectorPolicyJSON)
 
-		resp := h.create(vectorPolicyCreatePlan(testVectorPolicyJSON))
+		resp := h.create(plan)
 
 		requireNoDiagnostics(t, resp.Diagnostics)
 		assertStateString(t, resp.State, path.Root("vector_bucket"), testVectorBucketName)
 		assertStateString(t, resp.State, path.Root("id"), testVectorBucketName)
-		// The server reformatted the document; state must carry the server's
-		// exact bytes rather than the configured spelling.
-		assertStateString(t, resp.State, path.Root("policy"), serverPolicy)
+		// policy is Required and non-Computed: state must match the plan even
+		// if the server would reformat the stored JSON on a later read.
+		assertStateString(t, resp.State, path.Root("policy"), testVectorPolicyJSON)
 		lines := operationLines(recorder.snapshot())
-		if len(lines) != 2 || lines[0] != "POST /PutVectorBucketPolicy" || lines[1] != "POST /GetVectorBucketPolicy" {
-			t.Errorf("create requests = %v, want PUT then GET", lines)
+		if len(lines) != 1 || lines[0] != "POST /PutVectorBucketPolicy" {
+			t.Errorf("create requests = %v, want only PUT", lines)
 		}
 	})
 
@@ -173,23 +172,6 @@ func TestVectorBucketPolicyResourceLifecyclePaths(t *testing.T) {
 				vectorErrorBody("ServiceUnavailableException", "Vector service is unavailable"))),
 			wantDetail: []string{"ServiceUnavailableException", "RUSTFS_S3VECTORS_ENABLE"},
 		},
-		{
-			name: "read-back failure writes no state",
-			routes: vectorRoutes(
-				vectorRoute(http.MethodPost, "/PutVectorBucketPolicy", http.StatusOK, ""),
-				vectorRoute(http.MethodPost, "/GetVectorBucketPolicy", http.StatusForbidden,
-					vectorErrorBody("AccessDeniedException", "denied")),
-			),
-			wantDetail: []string{"reading the policy back failed", "AccessDeniedException"},
-		},
-		{
-			name: "empty read-back writes no state",
-			routes: vectorRoutes(
-				vectorRoute(http.MethodPost, "/PutVectorBucketPolicy", http.StatusOK, ""),
-				vectorRoute(http.MethodPost, "/GetVectorBucketPolicy", http.StatusOK, `{}`),
-			),
-			wantDetail: []string{"reading the policy back returned no policy"},
-		},
 	}
 	for _, tc := range createFailureCases {
 		t.Run("create: "+tc.name, func(t *testing.T) {
@@ -219,8 +201,26 @@ func TestVectorBucketPolicyResourceLifecyclePaths(t *testing.T) {
 		{
 			name: "returns the exact server document",
 			routes: vectorRoutes(vectorRoute(http.MethodPost, "/GetVectorBucketPolicy", http.StatusOK,
-				`{"policy":"{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": []\n}"}`)),
+				vectorPolicyResponse(testVectorPolicyJSON))),
 			wantPolicy: testVectorPolicyJSON,
+		},
+		{
+			name: "reformatted equivalent document keeps the configured policy in state",
+			routes: vectorRoutes(vectorRoute(http.MethodPost, "/GetVectorBucketPolicy", http.StatusOK,
+				vectorPolicyResponse(`{"Statement":[],"Version":"2012-10-17"}`))),
+			wantPolicy: testVectorPolicyJSON,
+		},
+		{
+			name: "semantically different document updates state as drift",
+			routes: vectorRoutes(vectorRoute(http.MethodPost, "/GetVectorBucketPolicy", http.StatusOK,
+				vectorPolicyResponse(`{"Statement":[{"Effect":"Deny"}],"Version":"2012-10-17"}`))),
+			wantPolicy: `{"Statement":[{"Effect":"Deny"}],"Version":"2012-10-17"}`,
+		},
+		{
+			name: "non-JSON server document updates state as drift",
+			routes: vectorRoutes(vectorRoute(http.MethodPost, "/GetVectorBucketPolicy", http.StatusOK,
+				vectorPolicyResponse(`not-json`))),
+			wantPolicy: "not-json",
 		},
 		{
 			name: "absent policy is removed from state",
@@ -263,22 +263,21 @@ func TestVectorBucketPolicyResourceLifecyclePaths(t *testing.T) {
 		})
 	}
 
-	t.Run("update: stores the server-returned replacement document", func(t *testing.T) {
-		serverPolicy := `{"Statement":[{"Effect":"Allow"}],"Version":"2012-10-17"}`
+	t.Run("update: stores the configured replacement document", func(t *testing.T) {
 		client, recorder := routedClient(t, vectorRoutes(
 			vectorRoute(http.MethodPost, "/PutVectorBucketPolicy", http.StatusOK, ""),
-			vectorRoute(http.MethodPost, "/GetVectorBucketPolicy", http.StatusOK, vectorPolicyResponse(serverPolicy)),
 		)...)
 		h := newCRUDHarness(t, NewVectorBucketPolicyResource(), client)
-		plan := vectorPolicyCreatePlan("{\n  \"Effect\": \"Allow\"\n}")
+		replacement := "{\n  \"Effect\": \"Allow\"\n}"
+		plan := vectorPolicyCreatePlan(replacement)
 
 		resp := h.update(plan, vectorPolicyState())
 
 		requireNoDiagnostics(t, resp.Diagnostics)
-		assertStateString(t, resp.State, path.Root("policy"), serverPolicy)
+		assertStateString(t, resp.State, path.Root("policy"), replacement)
 		lines := operationLines(recorder.snapshot())
-		if len(lines) != 2 || lines[0] != "POST /PutVectorBucketPolicy" || lines[1] != "POST /GetVectorBucketPolicy" {
-			t.Errorf("update requests = %v, want PUT then GET", lines)
+		if len(lines) != 1 || lines[0] != "POST /PutVectorBucketPolicy" {
+			t.Errorf("update requests = %v, want only PUT", lines)
 		}
 	})
 
@@ -293,23 +292,6 @@ func TestVectorBucketPolicyResourceLifecyclePaths(t *testing.T) {
 		assertErrorDiagnostic(t, resp.Diagnostics, "Error updating vector bucket policy",
 			"Could not set vector bucket policy on vectors-a: ")
 		assertDiagnosticDetail(t, resp.Diagnostics, "ValidationException")
-	})
-
-	t.Run("update: read-back failure keeps the prior state", func(t *testing.T) {
-		client, _ := routedClient(t, vectorRoutes(
-			vectorRoute(http.MethodPost, "/PutVectorBucketPolicy", http.StatusOK, ""),
-			vectorRoute(http.MethodPost, "/GetVectorBucketPolicy", http.StatusForbidden,
-				vectorErrorBody("AccessDeniedException", "denied")),
-		)...)
-		h := newCRUDHarness(t, NewVectorBucketPolicyResource(), client)
-		plan := vectorPolicyCreatePlan(`{"Statement":[]}`)
-
-		resp := h.update(plan, vectorPolicyState())
-
-		assertErrorDiagnostic(t, resp.Diagnostics, "Error updating vector bucket policy",
-			"Could not set vector bucket policy on vectors-a: reading the policy back failed")
-		assertDiagnosticDetail(t, resp.Diagnostics, "AccessDeniedException")
-		assertStateString(t, resp.State, path.Root("policy"), testVectorPolicyJSON)
 	})
 
 	deleteCases := []struct {
@@ -358,6 +340,34 @@ func TestVectorBucketPolicyResourceLifecyclePaths(t *testing.T) {
 
 		assertErrorDiagnostic(t, resp.Diagnostics, "Unexpected Resource Configure Type", "Expected *AllClient, got: string.")
 	})
+}
+
+func TestVectorPolicyDocumentsEqual(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		left  string
+		right string
+		want  bool
+	}{
+		{name: "identical strings", left: `{"a":1}`, right: `{"a":1}`, want: true},
+		{name: "reformatted and reordered", left: "{\n  \"b\": [1, 2],\n  \"a\": true\n}", right: `{"a":true,"b":[1,2]}`, want: true},
+		{name: "nested reordered", left: `{"Statement":[{"Effect":"Allow","Resource":["*"]}]}`, right: `{"Statement":[{"Resource":["*"],"Effect":"Allow"}]}`, want: true},
+		{name: "different value", left: `{"Effect":"Allow"}`, right: `{"Effect":"Deny"}`, want: false},
+		{name: "different array order", left: `{"Action":["a","b"]}`, right: `{"Action":["b","a"]}`, want: false},
+		{name: "number precision preserved", left: `{"n":1}`, right: `{"n":1.0}`, want: false},
+		{name: "invalid left", left: `{`, right: `{}`, want: false},
+		{name: "invalid right", left: `{}`, right: `{`, want: false},
+		{name: "trailing JSON value", left: `{}{}`, right: `{}`, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := vectorPolicyDocumentsEqual(tc.left, tc.right); got != tc.want {
+				t.Errorf("vectorPolicyDocumentsEqual(%q, %q) = %v, want %v", tc.left, tc.right, got, tc.want)
+			}
+		})
+	}
 }
 
 func TestVectorBucketPolicyResourceImportState(t *testing.T) {

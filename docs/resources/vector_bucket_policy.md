@@ -3,7 +3,9 @@ page_title: "rustfs_vector_bucket_policy Resource - rustfs"
 subcategory: ""
 description: |-
   Manage the raw policy document of an S3 Vectors vector bucket in RustFS 1.1.0 or later.
-  The policy must be valid JSON (jsonencode(...) is recommended); the provider rejects malformed JSON at plan time. RustFS enforces a 20 KiB (20,480 byte) document limit and rejects wildcard or public principals with 403 AccessDeniedException; those server errors are surfaced verbatim. The server-returned document is stored in state unchanged.
+  S3 Vectors calls are signed with the s3vectors service in the deployment region. The region comes from RUSTFS_REGION (default us-east-1); when RUSTFS_REGION is a comma-separated list, the first entry is used, and invalid values fall back to us-east-1. The signing region must match the region the RustFS server is configured with, or the s3vectors gateway rejects the request. The admin client's historical us-east-01 scope is never reused.
+  The policy must be valid JSON (jsonencode(...) is recommended); the provider rejects malformed JSON at plan time. RustFS enforces a 20 KiB (20,480 byte) document limit and rejects wildcard or public principals with 403 AccessDeniedException; those server errors are surfaced verbatim.
+  Apply stores the configured policy document in state. On refresh the provider compares the server-returned document semantically (ignoring JSON whitespace and object member order): a reformatted but equivalent document keeps the configured value in state without a diff, while a semantically different document is treated as drift and updates state so the next plan shows the configured policy against the server.
   A detached policy is removed from Terraform state on refresh (404 NotFoundException from GetVectorBucketPolicy), and destroying the resource removes the policy while leaving the vector bucket in place.
 ---
 
@@ -11,7 +13,11 @@ description: |-
 
 Manage the raw policy document of an S3 Vectors vector bucket in RustFS 1.1.0 or later.
 
-The policy must be valid JSON (`jsonencode(...)` is recommended); the provider rejects malformed JSON at plan time. RustFS enforces a 20 KiB (`20,480` byte) document limit and rejects wildcard or public principals with `403 AccessDeniedException`; those server errors are surfaced verbatim. The server-returned document is stored in state unchanged.
+S3 Vectors calls are signed with the `s3vectors` service in the deployment region. The region comes from `RUSTFS_REGION` (default `us-east-1`); when `RUSTFS_REGION` is a comma-separated list, the first entry is used, and invalid values fall back to `us-east-1`. The signing region must match the region the RustFS server is configured with, or the `s3vectors` gateway rejects the request. The admin client's historical `us-east-01` scope is never reused.
+
+The policy must be valid JSON (`jsonencode(...)` is recommended); the provider rejects malformed JSON at plan time. RustFS enforces a 20 KiB (`20,480` byte) document limit and rejects wildcard or public principals with `403 AccessDeniedException`; those server errors are surfaced verbatim.
+
+Apply stores the configured policy document in state. On refresh the provider compares the server-returned document semantically (ignoring JSON whitespace and object member order): a reformatted but equivalent document keeps the configured value in state without a diff, while a semantically different document is treated as drift and updates state so the next plan shows the configured policy against the server.
 
 A detached policy is removed from Terraform state on refresh (`404 NotFoundException` from `GetVectorBucketPolicy`), and destroying the resource removes the policy while leaving the vector bucket in place.
 

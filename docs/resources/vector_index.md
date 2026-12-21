@@ -3,7 +3,8 @@ page_title: "rustfs_vector_index Resource - rustfs"
 subcategory: ""
 description: |-
   Manage an S3 Vectors index in a RustFS 1.1.0 or later vector bucket.
-  Index calls are signed with the s3vectors service and the deployment region (default us-east-1, overridable with RUSTFS_REGION). Indices require RustFS 1.1.0 or later; an older server fails with a version-aware diagnostic before any request is sent.
+  S3 Vectors calls are signed with the s3vectors service in the deployment region. The region comes from RUSTFS_REGION (default us-east-1); when RUSTFS_REGION is a comma-separated list, the first entry is used, and invalid values fall back to us-east-1. The signing region must match the region the RustFS server is configured with, or the s3vectors gateway rejects the request. The admin client's historical us-east-01 scope is never reused.
+  Indices require RustFS 1.1.0 or later; an older server fails with a version-aware diagnostic before any request is sent.
   Every configurable attribute carries RequiresReplace: RustFS's CreateIndex takes the whole configuration and this provider does not manage the deferred update operations (UpdateIndexMode, UpdateMetadataConfiguration), so changing any of them creates a new index. Supported distance metrics are cosine and euclidean; the only vector data type is float32 and dimensions must be between 1 and 4096.
   RustFS 1.1.0 reports index_mode (normally ENHANCED) and has no index status field. CreateIndex only accepts ENHANCED indexes.
   Import uses <vector_bucket>/<index_name>.
@@ -13,7 +14,9 @@ description: |-
 
 Manage an S3 Vectors index in a RustFS 1.1.0 or later vector bucket.
 
-Index calls are signed with the `s3vectors` service and the deployment region (default `us-east-1`, overridable with `RUSTFS_REGION`). Indices require RustFS 1.1.0 or later; an older server fails with a version-aware diagnostic before any request is sent.
+S3 Vectors calls are signed with the `s3vectors` service in the deployment region. The region comes from `RUSTFS_REGION` (default `us-east-1`); when `RUSTFS_REGION` is a comma-separated list, the first entry is used, and invalid values fall back to `us-east-1`. The signing region must match the region the RustFS server is configured with, or the `s3vectors` gateway rejects the request. The admin client's historical `us-east-01` scope is never reused.
+
+Indices require RustFS 1.1.0 or later; an older server fails with a version-aware diagnostic before any request is sent.
 
 Every configurable attribute carries `RequiresReplace`: RustFS's `CreateIndex` takes the whole configuration and this provider does not manage the deferred update operations (`UpdateIndexMode`, `UpdateMetadataConfiguration`), so changing any of them creates a new index. Supported distance metrics are `cosine` and `euclidean`; the only vector data type is `float32` and dimensions must be between 1 and 4096.
 
@@ -65,8 +68,8 @@ output "documents_index_arn" {
 ### Optional
 
 - `data_type` (String) Vector data type. RustFS 1.1.0 models only `float32`, which is the default and is reported back by the server. Changing it forces a new index.
-- `encryption_configuration` (Attributes) Server-side encryption of the index. When omitted the index inherits the vector bucket encryption and the server reports the effective configuration; unencrypted indexes omit it. Configured values are preserved in state if the server omits the block or fields. Changing it forces a new index. (see [below for nested schema](#nestedatt--encryption_configuration))
-- `metadata_configuration` (Attributes) Metadata configuration fixed at index creation. RustFS returns this block only when at least one metadata key or text-search field is configured; configured fields are preserved in state if the server omits or normalizes them. Changing it forces a new index. (see [below for nested schema](#nestedatt--metadata_configuration))
+- `encryption_configuration` (Attributes) Server-side encryption of the index. When omitted at creation the index inherits the vector bucket encryption and the server reports the effective configuration; unencrypted indexes omit it. Configured values are preserved in state if the server omits the block or fields. This attribute is Optional+Computed: removing the block from configuration preserves the prior state (or the server-reported effective configuration) instead of clearing it; changing a configured value forces a new index. (see [below for nested schema](#nestedatt--encryption_configuration))
+- `metadata_configuration` (Attributes) Metadata configuration fixed at index creation. RustFS returns this block only when at least one metadata key or text-search field is configured; configured fields are preserved in state if the server omits or normalizes them. This attribute is Optional+Computed: omitting the block from configuration preserves the prior state (or the server-reported block) instead of clearing it, so removal does not plan a replacement. Changing a configured field forces a new index. (see [below for nested schema](#nestedatt--metadata_configuration))
 
 ### Read-Only
 
@@ -101,7 +104,7 @@ Required:
 
 Optional:
 
-- `language` (String) Optional analyzer language: en, fr, es, pt, it, de, nl, zh, ja or ko. When omitted, the server-reported or configured value is preserved.
+- `language` (String) Optional analyzer language: en, fr, es, pt, it, de, nl, zh, ja or ko. This attribute is Optional+Computed: omitting language preserves the prior state or server-reported language rather than clearing it; changing a configured language forces a new index.
 
 Read-Only:
 

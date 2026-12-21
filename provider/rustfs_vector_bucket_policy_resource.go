@@ -7,6 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"reflect"
+	"strings"
 
 	"github.com/caberdo/terraform-provider-rustfs/pkg/rustfs"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -49,10 +52,16 @@ func (r *vectorBucketPolicyResource) Schema(_ context.Context, _ resource.Schema
 		Description: "Manage the policy document of a RustFS S3 Vectors vector bucket",
 		MarkdownDescription: "Manage the raw policy document of an S3 Vectors vector bucket in RustFS " +
 			"1.1.0 or later.\n\n" +
+			vectorRegionDocumentation + "\n\n" +
 			"The policy must be valid JSON (`jsonencode(...)` is recommended); the provider rejects " +
 			"malformed JSON at plan time. RustFS enforces a 20 KiB (`20,480` byte) document limit and " +
 			"rejects wildcard or public principals with `403 AccessDeniedException`; those server " +
-			"errors are surfaced verbatim. The server-returned document is stored in state unchanged.\n\n" +
+			"errors are surfaced verbatim.\n\n" +
+			"Apply stores the configured policy document in state. On refresh the provider compares " +
+			"the server-returned document semantically (ignoring JSON whitespace and object member " +
+			"order): a reformatted but equivalent document keeps the configured value in state without " +
+			"a diff, while a semantically different document is treated as drift and updates state so " +
+			"the next plan shows the configured policy against the server.\n\n" +
 			"A detached policy is removed from Terraform state on refresh (`404 NotFoundException` " +
 			"from `GetVectorBucketPolicy`), and destroying the resource removes the policy while " +
 			"leaving the vector bucket in place.",
@@ -114,22 +123,36 @@ func (r *vectorBucketPolicyResource) ValidateConfig(ctx context.Context, req res
 	}
 }
 
-// putVectorBucketPolicyAndRead writes the policy and reads it back so Create
-// and Update store the server-returned document exactly, even when the server
-// formats or normalizes the JSON differently from the configuration.
-func putVectorBucketPolicyAndRead(ctx context.Context, client *AllClient, bucket, policy string) (string, error) {
-	service := vectorServiceClient(client)
-	if err := service.PutVectorBucketPolicy(ctx, bucket, policy); err != nil {
-		return "", err
+// vectorPolicyDocumentsEqual reports whether two policy documents carry the
+// same JSON value regardless of whitespace or object member order. Invalid
+// JSON on either side never compares equal, so a malformed server document is
+// treated as drift instead of silently matching.
+func vectorPolicyDocumentsEqual(left, right string) bool {
+	if left == right {
+		return true
 	}
-	stored, err := service.GetVectorBucketPolicy(ctx, bucket)
-	if err != nil {
-		return "", fmt.Errorf("reading the policy back failed: %w", err)
+	decode := func(raw string) (any, bool) {
+		decoder := json.NewDecoder(strings.NewReader(raw))
+		decoder.UseNumber()
+		var value any
+		if err := decoder.Decode(&value); err != nil {
+			return nil, false
+		}
+		var trailing any
+		if err := decoder.Decode(&trailing); err != io.EOF {
+			return nil, false
+		}
+		return value, true
 	}
-	if stored == "" {
-		return "", fmt.Errorf("reading the policy back returned no policy")
+	leftValue, ok := decode(left)
+	if !ok {
+		return false
 	}
-	return stored, nil
+	rightValue, ok := decode(right)
+	if !ok {
+		return false
+	}
+	return reflect.DeepEqual(leftValue, rightValue)
 }
 
 func (r *vectorBucketPolicyResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -140,8 +163,7 @@ func (r *vectorBucketPolicyResource) Create(ctx context.Context, req resource.Cr
 	}
 
 	bucket := plan.VectorBucket.ValueString()
-	stored, err := putVectorBucketPolicyAndRead(ctx, r.client, bucket, plan.Policy.ValueString())
-	if err != nil {
+	if err := vectorServiceClient(r.client).PutVectorBucketPolicy(ctx, bucket, plan.Policy.ValueString()); err != nil {
 		resp.Diagnostics.AddError(
 			"Error creating vector bucket policy",
 			vectorErrorDetail("Could not set vector bucket policy on "+bucket+": ", err),
@@ -149,7 +171,8 @@ func (r *vectorBucketPolicyResource) Create(ctx context.Context, req resource.Cr
 		return
 	}
 
-	plan.Policy = types.StringValue(stored)
+	// policy is a Required, non-Computed attribute: state must carry the
+	// configured document. Refresh compares semantically and reports drift.
 	plan.Id = types.StringValue(bucket)
 	tflog.Trace(ctx, "created a vector bucket policy resource", map[string]any{"vector_bucket": bucket})
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
@@ -181,8 +204,13 @@ func (r *vectorBucketPolicyResource) Read(ctx context.Context, req resource.Read
 		return
 	}
 
-	// Preserve the server-returned document exactly.
-	state.Policy = types.StringValue(policy)
+	// Keep the configured document when the server holds a semantically equal
+	// policy (for example reformatted JSON) so a Required attribute does not
+	// churn. A semantically different server document is real drift and
+	// replaces state so the next plan shows the difference.
+	if !vectorPolicyDocumentsEqual(state.Policy.ValueString(), policy) {
+		state.Policy = types.StringValue(policy)
+	}
 	state.Id = types.StringValue(bucket)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
@@ -195,8 +223,7 @@ func (r *vectorBucketPolicyResource) Update(ctx context.Context, req resource.Up
 	}
 
 	bucket := plan.VectorBucket.ValueString()
-	stored, err := putVectorBucketPolicyAndRead(ctx, r.client, bucket, plan.Policy.ValueString())
-	if err != nil {
+	if err := vectorServiceClient(r.client).PutVectorBucketPolicy(ctx, bucket, plan.Policy.ValueString()); err != nil {
 		resp.Diagnostics.AddError(
 			"Error updating vector bucket policy",
 			vectorErrorDetail("Could not set vector bucket policy on "+bucket+": ", err),
@@ -204,7 +231,7 @@ func (r *vectorBucketPolicyResource) Update(ctx context.Context, req resource.Up
 		return
 	}
 
-	plan.Policy = types.StringValue(stored)
+	// policy is Required and non-Computed, so state keeps the configured plan.
 	plan.Id = types.StringValue(bucket)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }

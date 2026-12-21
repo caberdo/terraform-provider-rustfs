@@ -52,9 +52,9 @@ func (d *vectorBucketsDataSource) Schema(_ context.Context, _ datasource.SchemaR
 		MarkdownDescription: "List every S3 Vectors vector bucket the RustFS 1.1.0 deployment reports, " +
 			"sorted by name. The provider follows `nextToken` across every page; results are sorted in " +
 			"the provider so a plan diff means a real change.\n\n" +
-			"Vector bucket calls are signed with the `s3vectors` service and the deployment region " +
-			"(default `us-east-1`, overridable with `RUSTFS_REGION`). Reading requires RustFS 1.1.0 or " +
-			"later; an older server fails with a version-aware diagnostic before any request is sent.",
+			vectorRegionDocumentation + "\n\n" +
+			"Reading requires RustFS 1.1.0 or later; an older server fails with a version-aware " +
+			"diagnostic before any request is sent.",
 		Attributes: map[string]schema.Attribute{
 			"buckets": schema.ListNestedAttribute{
 				Computed:    true,

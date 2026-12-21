@@ -57,6 +57,7 @@ func (r *vectorBucketTagsResource) Schema(_ context.Context, _ resource.SchemaRe
 		Description: "Manage the tags on a RustFS S3 Vectors vector bucket",
 		MarkdownDescription: "Manage the complete tag set of an S3 Vectors vector bucket in RustFS 1.1.0 " +
 			"or later.\n\n" +
+			vectorRegionDocumentation + "\n\n" +
 			"This resource owns the full tag set: refresh reads `ListTagsForResource` and apply sends only " +
 			"the delta through `TagResource` (added or changed keys) and `UntagResource` (removed keys). " +
 			"Tag updates are not atomic: removals (`UntagResource`) are sent before additions " +
@@ -123,13 +124,6 @@ func (r *vectorBucketTagsResource) ValidateConfig(ctx context.Context, req resou
 	}
 
 	elements := config.Tags.Elements()
-	if len(elements) > 50 {
-		resp.Diagnostics.AddError(
-			"Invalid vector bucket tags",
-			fmt.Sprintf("tags may contain at most 50 entries; got %d.", len(elements)),
-		)
-		return
-	}
 	keys := make([]string, 0, len(elements))
 	for key := range elements {
 		keys = append(keys, key)

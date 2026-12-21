@@ -3,14 +3,17 @@ page_title: "rustfs_vector_indexes Data Source - rustfs"
 subcategory: ""
 description: |-
   List every S3 Vectors index in one vector bucket of a RustFS 1.1.0 deployment, sorted by index name. The provider follows nextToken across every page so the result never depends on server list ordering.
-  Index calls are signed with the s3vectors service and the deployment region (default us-east-1, overridable with RUSTFS_REGION). Reading requires RustFS 1.1.0 or later; an older server fails with a version-aware diagnostic before any request is sent.
+  S3 Vectors calls are signed with the s3vectors service in the deployment region. The region comes from RUSTFS_REGION (default us-east-1); when RUSTFS_REGION is a comma-separated list, the first entry is used, and invalid values fall back to us-east-1. The signing region must match the region the RustFS server is configured with, or the s3vectors gateway rejects the request. The admin client's historical us-east-01 scope is never reused.
+  Reading requires RustFS 1.1.0 or later; an older server fails with a version-aware diagnostic before any request is sent.
 ---
 
 # rustfs_vector_indexes Data Source
 
 List every S3 Vectors index in one vector bucket of a RustFS 1.1.0 deployment, sorted by index name. The provider follows `nextToken` across every page so the result never depends on server list ordering.
 
-Index calls are signed with the `s3vectors` service and the deployment region (default `us-east-1`, overridable with `RUSTFS_REGION`). Reading requires RustFS 1.1.0 or later; an older server fails with a version-aware diagnostic before any request is sent.
+S3 Vectors calls are signed with the `s3vectors` service in the deployment region. The region comes from `RUSTFS_REGION` (default `us-east-1`); when `RUSTFS_REGION` is a comma-separated list, the first entry is used, and invalid values fall back to `us-east-1`. The signing region must match the region the RustFS server is configured with, or the `s3vectors` gateway rejects the request. The admin client's historical `us-east-01` scope is never reused.
+
+Reading requires RustFS 1.1.0 or later; an older server fails with a version-aware diagnostic before any request is sent.
 
 ## Example Usage
 
