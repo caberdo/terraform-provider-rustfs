@@ -50,6 +50,16 @@ func TestStorageUnitsClient(t *testing.T) {
 		}
 	})
 
+	t.Run("set fills missing mode from requested value", func(t *testing.T) {
+		client, _ := v110NewVersionedAdmin(t, "refs/tags/1.1.0", func(w http.ResponseWriter, r *http.Request) {
+			v110WriteJSON(w, http.StatusOK, `{"mode":"","can_update":true}`)
+		})
+		got, err := client.SetStorageUnits(context.Background(), "decimal")
+		if err != nil || got.Units != "decimal" {
+			t.Errorf("set = %+v err=%v", got, err)
+		}
+	})
+
 	t.Run("set accepts empty echo", func(t *testing.T) {
 		client, _ := v110NewVersionedAdmin(t, "refs/tags/1.1.0", func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)

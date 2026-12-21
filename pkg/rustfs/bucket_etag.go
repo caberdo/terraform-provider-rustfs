@@ -107,14 +107,17 @@ func (c *RustfsAdmin) SetBucketETagAlgorithm(ctx context.Context, bucket, algori
 	if err != nil {
 		return BucketETagAlgorithm{}, fmt.Errorf("read bucket ETag algorithm update response: %w", err)
 	}
-	setting := BucketETagAlgorithm{Bucket: bucket, Algorithm: algorithm}
+	setting := BucketETagAlgorithm{Algorithm: algorithm}
 	if len(bytes.TrimSpace(raw)) > 0 {
 		if err := json.Unmarshal(raw, &setting); err != nil {
 			return BucketETagAlgorithm{}, fmt.Errorf("decode bucket ETag algorithm update: %w", err)
 		}
-		if setting.Bucket == "" {
-			setting.Bucket = bucket
-		}
+	}
+	if setting.Bucket == "" {
+		setting.Bucket = bucket
+	}
+	if setting.Algorithm == "" {
+		setting.Algorithm = algorithm
 	}
 	return setting, nil
 }

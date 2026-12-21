@@ -5,6 +5,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -293,4 +294,25 @@ resource "rustfs_pool_maintenance" "test" {
 			},
 		},
 	})
+}
+
+func TestPoolMaintenanceAlreadyNormalRequiresStructuredAPIError(t *testing.T) {
+	if poolMaintenanceAlreadyNormal(nil) {
+		t.Error("nil error must not be treated as already normal")
+	}
+	if poolMaintenanceAlreadyNormal(errors.New("cluster is not currently in pool maintenance mode")) {
+		t.Error("plain error text must not be treated as already normal")
+	}
+	if poolMaintenanceAlreadyNormal(&rustfs.APIError{Code: "InternalError", StatusCode: 500, Message: "cluster is not currently in pool maintenance mode"}) {
+		t.Error("unrelated APIError code must not be treated as already normal")
+	}
+	if poolMaintenanceAlreadyNormal(&rustfs.APIError{Code: "OperationAborted", StatusCode: 409, Message: "something else"}) {
+		t.Error("unrelated message must not be treated as already normal")
+	}
+	if !poolMaintenanceAlreadyNormal(&rustfs.APIError{Code: "OperationAborted", StatusCode: 409, Message: "cluster is not currently in pool maintenance mode"}) {
+		t.Error("structured OperationAborted should be treated as already normal")
+	}
+	if !poolMaintenanceAlreadyNormal(&rustfs.APIError{Code: "Conflict", StatusCode: 409, Message: "Cluster is not currently in pool maintenance mode."}) {
+		t.Error("structured Conflict should be treated as already normal")
+	}
 }

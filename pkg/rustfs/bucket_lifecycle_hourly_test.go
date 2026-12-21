@@ -192,8 +192,23 @@ func TestBucketLifecycleHourlyClientConflictsAndErrors(t *testing.T) {
 		if !asUnsupported(err, &unsupported) || unsupported.APIVersion != "v4" {
 			t.Fatalf("expected unsupported v4 feature, got %v", err)
 		}
+		if _, err := client.PutBucketLifecycleHourly(context.Background(), "b", "rev", doc); err == nil || !IsUnsupportedFeature(err) {
+			t.Fatalf("expected unsupported v4 feature from put, got %v", err)
+		}
 		if routed.Load() != 0 {
 			t.Errorf("route called on old server")
+		}
+	})
+
+	t.Run("invalid revision charset is rejected before request", func(t *testing.T) {
+		client, routed := v110NewVersionedAdmin(t, "refs/tags/1.1.0", nil)
+		for _, revision := range []string{"bad revision", "bad\r\nX-Injected: 1", "bad\"quote", "bad;semi"} {
+			if _, err := client.PutBucketLifecycleHourly(context.Background(), "b", revision, doc); err == nil || !strings.Contains(err.Error(), "invalid character") {
+				t.Errorf("revision %q: expected charset error, got %v", revision, err)
+			}
+		}
+		if routed.Load() != 0 {
+			t.Errorf("route called for invalid revision")
 		}
 	})
 

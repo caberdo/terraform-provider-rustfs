@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/url"
 )
 
 // FeatureQuotaStats is the quota subsystem's view of one bucket's limit and
@@ -101,10 +102,14 @@ func (q *Quota) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func quotaBucketPath(prefix, bucket string) string {
+	return prefix + url.PathEscape(bucket)
+}
+
 func (c *RustfsAdmin) ReadQuota(ctx context.Context, bucket string) (quota Quota, err error) {
 	req_data := RequestData{
 		Method:  "GET",
-		RelPath: "quota/" + bucket,
+		RelPath: quotaBucketPath("quota/", bucket),
 	}
 	resp, err := c.doRequest(ctx, req_data)
 	if err != nil {
@@ -123,7 +128,7 @@ func (c *RustfsAdmin) SetQuota(ctx context.Context, new Quota) (quota Quota, err
 	}
 	req_data := RequestData{
 		Method:  "PUT",
-		RelPath: "quota/" + new.Bucket,
+		RelPath: quotaBucketPath("quota/", new.Bucket),
 		Content: bytes,
 	}
 	resp, err := c.doRequest(ctx, req_data)
@@ -141,7 +146,7 @@ func (c *RustfsAdmin) SetQuota(ctx context.Context, new Quota) (quota Quota, err
 func (c *RustfsAdmin) DeleteQuota(ctx context.Context, bucket string) (Quota, error) {
 	resp, err := c.doRequest(ctx, RequestData{
 		Method:  "DELETE",
-		RelPath: "quota/" + bucket,
+		RelPath: quotaBucketPath("quota/", bucket),
 	})
 	if err != nil {
 		return Quota{}, err
@@ -182,7 +187,7 @@ func (c *RustfsAdmin) GetQuotaStats(ctx context.Context, bucket string) (QuotaSt
 
 	resp, err := c.doRequest(ctx, RequestData{
 		Method:  "GET",
-		RelPath: "quota-stats/" + bucket,
+		RelPath: quotaBucketPath("quota-stats/", bucket),
 	})
 	if err != nil {
 		return QuotaStats{}, c.featureErrorPreservingCode(ctx, err, FeatureQuotaStats)
@@ -227,7 +232,7 @@ func (c *RustfsAdmin) CheckQuota(ctx context.Context, bucket, operationType stri
 
 	resp, err := c.doRequest(ctx, RequestData{
 		Method:  "POST",
-		RelPath: "quota-check/" + bucket,
+		RelPath: quotaBucketPath("quota-check/", bucket),
 		Content: body,
 	})
 	if err != nil {

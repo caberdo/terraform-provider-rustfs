@@ -210,14 +210,11 @@ func decodeJSONObject(raw []byte) (map[string]json.RawMessage, error) {
 		return nil, errors.New("empty JSON body")
 	}
 	if trimmed[0] != '{' {
-		return nil, fmt.Errorf("expected JSON object, got %q", string(trimmed))
+		return nil, fmt.Errorf("expected JSON object, got %q", truncatedPreview(string(trimmed)))
 	}
 	var object map[string]json.RawMessage
 	if err := json.Unmarshal(trimmed, &object); err != nil {
 		return nil, err
-	}
-	if object == nil {
-		return nil, errors.New("expected JSON object, got null")
 	}
 	return object, nil
 }
@@ -460,10 +457,7 @@ func (c *RustfsAdmin) EnterPoolMaintenance(ctx context.Context, request PoolMain
 	if err := c.CheckFeature(ctx, FeaturePoolMaintenanceEnter); err != nil {
 		return PoolMaintenanceStatus{}, err
 	}
-	body, err := json.Marshal(request)
-	if err != nil {
-		return PoolMaintenanceStatus{}, err
-	}
+	body := marshalPoolRequest(request)
 	resp, err := c.doRequest(ctx, RequestData{
 		Method:  http.MethodPost,
 		RelPath: "pools/maintenance/enter",
@@ -490,10 +484,7 @@ func (c *RustfsAdmin) ExitPoolMaintenance(ctx context.Context, request PoolMaint
 	if err := c.CheckFeature(ctx, FeaturePoolMaintenanceExit); err != nil {
 		return PoolReloadResult{}, err
 	}
-	body, err := json.Marshal(request)
-	if err != nil {
-		return PoolReloadResult{}, err
-	}
+	body := marshalPoolRequest(request)
 	resp, err := c.doRequest(ctx, RequestData{
 		Method:  http.MethodPost,
 		RelPath: "pools/maintenance/exit",
@@ -521,10 +512,7 @@ func (c *RustfsAdmin) CheckPoolConfig(ctx context.Context, request PoolConfigChe
 	if err := c.CheckFeature(ctx, FeaturePoolConfigCheck); err != nil {
 		return PoolConfigCheckReport{}, err
 	}
-	body, err := marshalPoolRequest(request)
-	if err != nil {
-		return PoolConfigCheckReport{}, err
-	}
+	body := marshalPoolRequest(request)
 	resp, err := c.doRequest(ctx, RequestData{
 		Method:  http.MethodPost,
 		RelPath: "pools/config/check",
@@ -552,10 +540,7 @@ func (c *RustfsAdmin) PreflightPoolReload(ctx context.Context, request PoolConfi
 	if err := c.CheckFeature(ctx, FeaturePoolPreflight); err != nil {
 		return PoolPreflightReport{}, err
 	}
-	body, err := marshalPoolRequest(request)
-	if err != nil {
-		return PoolPreflightReport{}, err
-	}
+	body := marshalPoolRequest(request)
 	resp, err := c.doRequest(ctx, RequestData{
 		Method:  http.MethodPost,
 		RelPath: "pools/preflight",
@@ -582,10 +567,7 @@ func (c *RustfsAdmin) ReloadPools(ctx context.Context, request PoolReloadRequest
 	if err := c.CheckFeature(ctx, FeaturePoolsReload); err != nil {
 		return PoolReloadResult{}, err
 	}
-	body, err := marshalPoolRequest(request)
-	if err != nil {
-		return PoolReloadResult{}, err
-	}
+	body := marshalPoolRequest(request)
 	resp, err := c.doRequest(ctx, RequestData{
 		Method:  http.MethodPost,
 		RelPath: "pools/reload",
@@ -609,15 +591,12 @@ func (c *RustfsAdmin) ReloadPools(ctx context.Context, request PoolReloadRequest
 
 // marshalPoolRequest always sends a JSON object, never an empty body, for the
 // optional-body pool routes.
-func marshalPoolRequest(request any) ([]byte, error) {
+func marshalPoolRequest(request any) []byte {
 	body, err := json.Marshal(request)
-	if err != nil {
-		return nil, err
+	if err != nil || len(body) == 0 || string(body) == "null" {
+		return []byte("{}")
 	}
-	if len(body) == 0 || string(body) == "null" {
-		return []byte("{}"), nil
-	}
-	return body, nil
+	return body
 }
 
 func decodePoolConfigCheckReport(raw []byte) (PoolConfigCheckReport, error) {

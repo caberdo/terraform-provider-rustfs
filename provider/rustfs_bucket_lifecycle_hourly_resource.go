@@ -50,13 +50,15 @@ func (r *BucketLifecycleHourlyResource) Metadata(_ context.Context, req resource
 func (r *BucketLifecycleHourlyResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	description := "Manage the hourly lifecycle configuration of a bucket through the RustFS 1.1.0 v4 admin API " +
 		"(GET/PUT /rustfs/admin/v4/buckets/{bucket}/lifecycle/hourly). The full hourly configuration " +
-		"document is managed with optimistic concurrency: `document` is the canonical `{version, rules}` " +
+		"document is managed with optimistic concurrency: `document` is the configured `{version, rules}` " +
 		"JSON document and `revision` is the server-managed revision (also returned as the ETag). Updates " +
 		"send the prior revision as If-Match with a payload SHA-256 header; a stale revision returns " +
 		"`412 PreconditionFailed` and the provider asks you to refresh instead of overwriting another " +
-		"writer's change. Documents are stored in canonical form with the server-managed revision " +
-		"removed. RustFS has no DELETE route for hourly lifecycle rules: destroying this resource writes " +
-		"an empty `rules` array with the current revision and emits a warning. Requires " +
+		"writer's change. The configured document is stored verbatim in state while normalization " +
+		"(stripping the server-managed revision and canonicalizing JSON for transport) is applied to " +
+		"requests; reads compare documents semantically and only replace state when the server document " +
+		"actually changed. RustFS has no DELETE route for hourly lifecycle rules: destroying this resource " +
+		"writes an empty `rules` array with the current revision and emits a warning. Requires " +
 		"`s3:GetLifecycleConfiguration` for reads and `s3:PutLifecycleConfiguration` for writes."
 	resp.Schema = schema.Schema{
 		Description:         description,

@@ -208,3 +208,56 @@ func TestQuotaMetadataReloadErrorBranches(t *testing.T) {
 		t.Errorf("delete = %+v err=%v", got, err)
 	}
 }
+
+func TestQuotaRoutesEscapeBucketNames(t *testing.T) {
+	hostile := "team/a?b"
+	escaped := "team%2Fa%3Fb"
+	var requests []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.RequestURI)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"bucket":"team/a?b","quota":1,"quota_type":"HARD","allowed":true}`)
+	}))
+	defer srv.Close()
+	client := New(&RustfsAdminConfig{Endpoint: strings.TrimPrefix(srv.URL, "http://"), AccessKey: "a", AccessSecret: "s"})
+	ctx := context.Background()
+	if _, err := client.ReadQuota(ctx, hostile); err != nil {
+		t.Fatalf("ReadQuota: %v", err)
+	}
+	if _, err := client.SetQuota(ctx, Quota{Bucket: hostile, Quota: 1}); err != nil {
+		t.Fatalf("SetQuota: %v", err)
+	}
+	if _, err := client.DeleteQuota(ctx, hostile); err != nil {
+		t.Fatalf("DeleteQuota: %v", err)
+	}
+	if _, err := client.GetQuotaStats(ctx, hostile); err != nil {
+		t.Fatalf("GetQuotaStats: %v", err)
+	}
+	if _, err := client.CheckQuota(ctx, hostile, "PUT", 1); err != nil {
+		t.Fatalf("CheckQuota: %v", err)
+	}
+	want := []string{
+		"GET /rustfs/admin/v3/quota/" + escaped,
+		"PUT /rustfs/admin/v3/quota/" + escaped,
+		"DELETE /rustfs/admin/v3/quota/" + escaped,
+		"GET /rustfs/admin/v3/quota-stats/" + escaped,
+		"POST /rustfs/admin/v3/quota-check/" + escaped,
+	}
+	if strings.Join(requests, "\n") != strings.Join(want, "\n") {
+		t.Errorf("requests = %v, want %v", requests, want)
+	}
+}
+
+func TestQuotaStatsAndCheckDecodeErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{`)
+	}))
+	defer srv.Close()
+	client := New(&RustfsAdminConfig{Endpoint: strings.TrimPrefix(srv.URL, "http://"), AccessKey: "a", AccessSecret: "s"})
+	if _, err := client.GetQuotaStats(context.Background(), "b"); err == nil {
+		t.Error("expected GetQuotaStats decode error")
+	}
+	if _, err := client.CheckQuota(context.Background(), "b", "PUT", 1); err == nil {
+		t.Error("expected CheckQuota decode error")
+	}
+}

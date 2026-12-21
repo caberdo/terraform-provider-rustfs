@@ -161,7 +161,7 @@ func (c *RustfsAdmin) GetBucketLifecycleHourly(ctx context.Context, bucket strin
 		return BucketLifecycleHourly{}, err
 	}
 
-	status, headers, body, err := c.adminV4Request(
+	_, headers, body, err := c.adminV4Request(
 		ctx,
 		http.MethodGet,
 		hourlyLifecyclePath(bucket),
@@ -172,9 +172,6 @@ func (c *RustfsAdmin) GetBucketLifecycleHourly(ctx context.Context, bucket strin
 	if err != nil {
 		return BucketLifecycleHourly{}, err
 	}
-	if status < 200 || status > 299 {
-		return BucketLifecycleHourly{}, fmt.Errorf("read bucket hourly lifecycle configuration: unexpected status %d", status)
-	}
 	configuration, err := decodeBucketLifecycleHourly(body, headers, bucket)
 	if err != nil {
 		return BucketLifecycleHourly{}, fmt.Errorf("read bucket hourly lifecycle configuration: %w", err)
@@ -182,7 +179,31 @@ func (c *RustfsAdmin) GetBucketLifecycleHourly(ctx context.Context, bucket strin
 	return configuration, nil
 }
 
-// PutBucketLifecycleHourly replaces the hourly configuration with PUT
+// validateHourlyLifecycleRevision strips optional surrounding quotes and
+// rejects characters that are unsafe in an If-Match header. Empty is allowed:
+// the server requires a revision and callers read one first when needed.
+func validateHourlyLifecycleRevision(revision string) (string, error) {
+	trimmed := strings.Trim(strings.TrimSpace(revision), `"`)
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == ':' {
+			continue
+		}
+		return "", fmt.Errorf("hourly lifecycle revision %q contains invalid character %q", truncatedPreview(trimmed), c)
+	}
+	return trimmed, nil
+}
+
+func truncatedPreview(value string) string {
+	const limit = 64
+	if len(value) > limit {
+		return value[:limit] + "..."
+	}
+	return value
+}
+
+// PutBucketLifecycleHourly replaces the hourly configuration with PUT// PutBucketLifecycleHourly replaces the hourly configuration with PUT
 // /rustfs/admin/v4/buckets/{bucket}/lifecycle/hourly. RustFS requires an
 // If-Match revision (the one read from GET) and one payload SHA-256 header; the
 // signing transport sets x-amz-content-sha256 over the exact body. A stale
@@ -201,13 +222,17 @@ func (c *RustfsAdmin) PutBucketLifecycleHourly(ctx context.Context, bucket, revi
 	}
 	bodyBytes := []byte(normalized)
 
+	trimmedRevision, err := validateHourlyLifecycleRevision(revision)
+	if err != nil {
+		return BucketLifecycleHourly{}, err
+	}
 	headers := http.Header{}
 	headers.Set("Content-Type", "application/json")
-	if trimmed := strings.Trim(strings.TrimSpace(revision), `"`); trimmed != "" {
-		headers.Set("If-Match", `"`+trimmed+`"`)
+	if trimmedRevision != "" {
+		headers.Set("If-Match", `"`+trimmedRevision+`"`)
 	}
 
-	status, responseHeaders, body, err := c.adminV4Request(
+	_, responseHeaders, body, err := c.adminV4Request(
 		ctx,
 		http.MethodPut,
 		hourlyLifecyclePath(bucket),
@@ -217,9 +242,6 @@ func (c *RustfsAdmin) PutBucketLifecycleHourly(ctx context.Context, bucket, revi
 	)
 	if err != nil {
 		return BucketLifecycleHourly{}, err
-	}
-	if status < 200 || status > 299 {
-		return BucketLifecycleHourly{}, fmt.Errorf("write bucket hourly lifecycle configuration: unexpected status %d", status)
 	}
 	if len(bytes.TrimSpace(body)) == 0 {
 		// An empty write response carries no new revision. Never reuse the old
@@ -252,17 +274,11 @@ func (c *RustfsAdmin) PutBucketLifecycleHourly(ctx context.Context, bucket, revi
 			)
 		}
 		written.Revision = readBack.Revision
-		if written.Document == "" {
-			written.Document = readBack.Document
-		}
 		if written.Revision == "" {
 			return BucketLifecycleHourly{}, errors.New(
 				"write bucket hourly lifecycle configuration: the server response carried no revision and the subsequent read reported none",
 			)
 		}
-	}
-	if written.Document == "" {
-		written.Document = normalized
 	}
 	return written, nil
 }

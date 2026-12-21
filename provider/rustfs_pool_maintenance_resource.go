@@ -108,21 +108,17 @@ func (r *PoolMaintenanceResource) Configure(_ context.Context, req resource.Conf
 }
 
 func poolMaintenanceAlreadyNormal(err error) bool {
-	if err == nil {
-		return false
-	}
-	if rustfs.IsUnsupportedFeature(err) {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	if !strings.Contains(msg, "not currently in pool maintenance mode") {
+	if err == nil || rustfs.IsUnsupportedFeature(err) {
 		return false
 	}
 	var apiErr *rustfs.APIError
-	if errors.As(err, &apiErr) {
-		return apiErr.Code == "OperationAborted" || apiErr.Code == "Conflict" || apiErr.StatusCode == 409
+	if !errors.As(err, &apiErr) {
+		return false
 	}
-	return true
+	if apiErr.Code != "OperationAborted" && apiErr.Code != "Conflict" && apiErr.StatusCode != 409 {
+		return false
+	}
+	return strings.Contains(strings.ToLower(apiErr.Message), "not currently in pool maintenance mode")
 }
 
 func (r *PoolMaintenanceResource) enter(ctx context.Context, pool, mode string) (rustfs.PoolMaintenanceStatus, error) {

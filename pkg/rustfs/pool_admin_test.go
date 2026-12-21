@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -447,18 +448,34 @@ func TestPoolAdminDecodeReports(t *testing.T) {
 		}
 	})
 
-	t.Run("marshalPoolRequest normalizes nil and rejects unmarshalable values", func(t *testing.T) {
-		body, err := marshalPoolRequest(nil)
-		if err != nil || string(body) != "{}" {
-			t.Errorf("nil body = %q err=%v", body, err)
+	t.Run("marshalPoolRequest normalizes nil and falls back for unmarshalable values", func(t *testing.T) {
+		if body := marshalPoolRequest(nil); string(body) != "{}" {
+			t.Errorf("nil body = %q", body)
 		}
 		var typedNil *PoolReloadRequest
-		body, err = marshalPoolRequest(typedNil)
-		if err != nil || string(body) != "{}" {
-			t.Errorf("typed nil body = %q err=%v", body, err)
+		if body := marshalPoolRequest(typedNil); string(body) != "{}" {
+			t.Errorf("typed nil body = %q", body)
 		}
-		if _, err := marshalPoolRequest(make(chan int)); err == nil {
-			t.Error("expected marshal error for a channel")
+		if body := marshalPoolRequest(make(chan int)); string(body) != "{}" {
+			t.Errorf("channel body = %q, want {}", body)
+		}
+	})
+
+	t.Run("decodeJSONObject truncates huge body previews", func(t *testing.T) {
+		huge := strings.Repeat("x", 10000)
+		_, err := decodeJSONObject([]byte(huge))
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if len(err.Error()) > 200 || !strings.Contains(err.Error(), "...") {
+			t.Errorf("error is not truncated: len=%d %q", len(err.Error()), err.Error())
+		}
+	})
+
+	t.Run("config check derives invalid verdict when valid is false", func(t *testing.T) {
+		report, err := decodePoolConfigCheckReport([]byte(`{"valid":false}`))
+		if err != nil || report.Verdict != "invalid" {
+			t.Errorf("report = %+v err=%v", report, err)
 		}
 	})
 }
