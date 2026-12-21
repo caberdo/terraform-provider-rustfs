@@ -234,6 +234,16 @@ func TestReplicationMetadataRepairResourceValidateConfig(t *testing.T) {
 			wantDetail:  "key must be omitted for replica_tags",
 		},
 		{
+			name: "replica tags rejects configured version_id in config validation",
+			plan: func() *ReplicationMetadataRepairResourceModel {
+				plan := withEvidence("replica_tags", "photos", "photos")
+				plan.VersionID = types.StringValue("unexpected")
+				return plan
+			}(),
+			wantSummary: "Invalid replication metadata repair configuration",
+			wantDetail:  "version_id must be omitted for replica_tags",
+		},
+		{
 			name:        "confirm mismatch on replica tags",
 			plan:        withEvidence("replica_tags", "photos", "other"),
 			wantSummary: "Invalid replication metadata repair confirmation",
@@ -431,6 +441,97 @@ func TestReplicationMetadataRepairResourceCreate(t *testing.T) {
 		assertErrorDiagnostic(t, resp.Diagnostics, "Replication metadata repair is not available on this RustFS server", "POST /rustfs/admin/v3/replication/replica-tags/{bucket}")
 		h.assertNoPartialState(resp, plan)
 	})
+}
+
+// TestReplicationMetadataRepairSignedTriggerChangeRecordsNewVersionID covers
+// the replacement plan Terraform produces after a signed repair: the prior
+// computed version_id is carried in the plan alongside the new trigger, and a
+// replacement must still send one POST and record the new response version id.
+func TestReplicationMetadataRepairSignedTriggerChangeRecordsNewVersionID(t *testing.T) {
+	const evidence = `{"key":"uploads/image.jpg","version_id":"4a1c2b3c-4d5e-6f70-8a9b-0c1d2e3f4a5b","tags":[{"key":"env","value":"prod"}]}`
+	const oldVersion = "11111111-1111-4111-8111-111111111111"
+	const newVersion = "22222222-2222-4222-8222-222222222222"
+
+	for _, operation := range []string{"replica_tags", "replica_metadata"} {
+		t.Run(operation, func(t *testing.T) {
+			route := "replica-tags"
+			if operation == "replica_metadata" {
+				route = "replica-metadata"
+			}
+			var postCount int
+			client := httptestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/rustfs/admin/v3/healthinfo" {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"version":"refs/tags/1.1.0"}`))
+					return
+				}
+				if r.Method != http.MethodPost || r.URL.Path != "/rustfs/admin/v3/replication/"+route+"/photos" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				postCount++
+				_, _ = io.ReadAll(r.Body)
+				w.Header().Set("X-Amz-Version-Id", newVersion)
+				w.WriteHeader(http.StatusOK)
+			}))
+			h := newCRUDHarness(t, NewReplicationMetadataRepairResource(), client)
+
+			state := replicationRepairPlan(operation, "photos", "photos")
+			state.ID = types.StringValue(operation + "/photos")
+			state.EvidenceJSON = types.StringValue(evidence)
+			state.VersionID = types.StringValue(oldVersion)
+			state.RawJSON = types.StringValue("")
+
+			plan := replicationRepairPlan(operation, "photos", "photos")
+			plan.EvidenceJSON = types.StringValue(evidence)
+			plan.Triggers = triggersMap(t, "run", "2")
+			// Plan modifiers carry the prior computed response version_id into
+			// the replacement plan.
+			plan.VersionID = types.StringValue(oldVersion)
+
+			resp := h.update(plan, state)
+
+			requireNoDiagnostics(t, resp.Diagnostics)
+			if postCount != 1 {
+				t.Errorf("POST count = %d, want exactly 1", postCount)
+			}
+			assertStateString(t, resp.State, path.Root("version_id"), newVersion)
+			assertStateString(t, resp.State, path.Root("id"), operation+"/photos")
+		})
+	}
+}
+
+// TestReplicationMetadataRepairLegacyConfiguredVersionIDIsNotOverwritten
+// guards the legacy route's version_id, which is a required query parameter:
+// an x-amz-version-id response header must not replace the configured source
+// version and create drift.
+func TestReplicationMetadataRepairLegacyConfiguredVersionIDIsNotOverwritten(t *testing.T) {
+	const configuredVersion = "4a1c2b3c-4d5e-6f70-8a9b-0c1d2e3f4a5b"
+	const responseVersion = "99999999-9999-4999-8999-999999999999"
+	var postCount int
+	client := httptestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/rustfs/admin/v3/healthinfo" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"version":"refs/tags/1.1.0"}`))
+			return
+		}
+		postCount++
+		if r.URL.RawQuery != "arn=arn%3Arustfs%3Areplication%3Aus-east-1%3Apeer%3Aphotos&bucket=photos&key=uploads%2Fimage.jpg&versionId="+configuredVersion {
+			t.Errorf("unexpected query %q", r.URL.RawQuery)
+		}
+		w.Header().Set("X-Amz-Version-Id", responseVersion)
+		_, _ = w.Write([]byte(`{"version_identity":"source_version"}`))
+	}))
+	h := newCRUDHarness(t, NewReplicationMetadataRepairResource(), client)
+	plan := legacyRepairPlan("legacy_metadata")
+	plan.VersionID = types.StringValue(configuredVersion)
+
+	resp := h.create(plan)
+
+	requireNoDiagnostics(t, resp.Diagnostics)
+	if postCount != 1 {
+		t.Errorf("POST count = %d, want 1", postCount)
+	}
+	assertStateString(t, resp.State, path.Root("version_id"), configuredVersion)
 }
 
 // TestReplicationMetadataRepairProviderFixtureRequests pins the provider's

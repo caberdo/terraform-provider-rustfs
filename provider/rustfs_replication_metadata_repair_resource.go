@@ -233,14 +233,20 @@ func (r *ReplicationMetadataRepairResource) ValidateConfig(ctx context.Context, 
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	validateReplicationMetadataRepairPlan(&config, &resp.Diagnostics)
+	validateReplicationMetadataRepairPlan(&config, &resp.Diagnostics, true)
 }
 
 // validateReplicationMetadataRepairPlan enforces the confirmation interlock,
 // operation-specific query/evidence rules and JSON evidence shape. Only
 // unknown values are deferred; null, empty and mismatched values are reported
 // as attribute errors so a configuration cannot bypass `confirm`.
-func validateReplicationMetadataRepairPlan(plan *ReplicationMetadataRepairResourceModel, diagnostics *diag.Diagnostics) {
+//
+// configuredOnly is true during ValidateConfig, where key/arn/version_id are
+// still configuration values and a signed operation must reject them. During
+// Create/Update plan validation it is false: version_id is Optional+Computed
+// and a replacement plan legitimately carries the prior response's computed
+// version_id, which runRepair ignores and overwrites from the new response.
+func validateReplicationMetadataRepairPlan(plan *ReplicationMetadataRepairResourceModel, diagnostics *diag.Diagnostics, configuredOnly bool) {
 	confirmPresent := false
 	if !plan.Confirm.IsUnknown() {
 		if plan.Confirm.IsNull() || strings.TrimSpace(plan.Confirm.ValueString()) == "" {
@@ -300,7 +306,9 @@ func validateReplicationMetadataRepairPlan(plan *ReplicationMetadataRepairResour
 		}
 		rejectRepairField(plan.Key, "key", operation, diagnostics)
 		rejectRepairField(plan.ARN, "arn", operation, diagnostics)
-		rejectRepairField(plan.VersionID, "version_id", operation, diagnostics)
+		if configuredOnly {
+			rejectRepairField(plan.VersionID, "version_id", operation, diagnostics)
+		}
 		validateReplicationEvidenceJSON(plan.EvidenceJSON, true, diagnostics)
 	}
 
@@ -411,7 +419,7 @@ func (r *ReplicationMetadataRepairResource) Delete(_ context.Context, _ resource
 }
 
 func (r *ReplicationMetadataRepairResource) runRepair(ctx context.Context, plan *ReplicationMetadataRepairResourceModel, diagnostics *diag.Diagnostics) bool {
-	validateReplicationMetadataRepairPlan(plan, diagnostics)
+	validateReplicationMetadataRepairPlan(plan, diagnostics, false)
 	if diagnostics.HasError() {
 		return false
 	}
@@ -427,10 +435,12 @@ func (r *ReplicationMetadataRepairResource) runRepair(ctx context.Context, plan 
 	operation := plan.Operation.ValueString()
 	bucket := plan.Bucket.ValueString()
 	input := rustfs.ReplicationMetadataRepairRequest{
-		Bucket:    bucket,
-		Key:       plan.Key.ValueString(),
-		ARN:       plan.ARN.ValueString(),
-		VersionID: plan.VersionID.ValueString(),
+		Bucket: bucket,
+		Key:    plan.Key.ValueString(),
+		ARN:    plan.ARN.ValueString(),
+	}
+	if operation == replicationRepairOperationLegacyMetadata {
+		input.VersionID = plan.VersionID.ValueString()
 	}
 	if !plan.EvidenceJSON.IsNull() && !plan.EvidenceJSON.IsUnknown() && plan.EvidenceJSON.ValueString() != "" {
 		input.Body = []byte(plan.EvidenceJSON.ValueString())
@@ -484,10 +494,16 @@ func (r *ReplicationMetadataRepairResource) runRepair(ctx context.Context, plan 
 	plan.JobID = optionalNonEmptyString(result.JobID)
 	plan.Status = optionalNonEmptyString(result.Status)
 	plan.Outcome = optionalNonEmptyString(result.Outcome)
-	if result.VersionID != "" {
-		plan.VersionID = types.StringValue(result.VersionID)
-	} else if operation != replicationRepairOperationLegacyMetadata {
-		plan.VersionID = types.StringNull()
+	if operation != replicationRepairOperationLegacyMetadata {
+		// Signed replica routes return the repaired target version in the
+		// x-amz-version-id header and own this computed attribute. The legacy
+		// route's version_id is a required input query parameter; a response
+		// header must not overwrite it.
+		if result.VersionID != "" {
+			plan.VersionID = types.StringValue(result.VersionID)
+		} else {
+			plan.VersionID = types.StringNull()
+		}
 	}
 	plan.RawJSON = types.StringValue(result.RawJSON)
 	return true
