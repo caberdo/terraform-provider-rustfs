@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -533,8 +532,8 @@ func TestBucketNotificationResourceCanonicalDelete(t *testing.T) {
 		rec.assertNoRequest(t, "PUT ")
 	})
 
-	t.Run("1.1.0 canonical delete sends the notification query", func(t *testing.T) {
-		var gotMethod, gotPath, gotQuery string
+	t.Run("1.1.0 canonical delete sends the notification query and expected owner header", func(t *testing.T) {
+		var gotMethod, gotPath, gotQuery, gotOwner string
 		client := httptestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/rustfs/admin/v3/healthinfo" {
 				w.Header().Set("Content-Type", "application/json")
@@ -542,15 +541,22 @@ func TestBucketNotificationResourceCanonicalDelete(t *testing.T) {
 				return
 			}
 			gotMethod, gotPath, gotQuery = r.Method, r.URL.EscapedPath(), r.URL.RawQuery
+			gotOwner = r.Header.Get("X-Amz-Expected-Bucket-Owner")
 			w.WriteHeader(http.StatusNoContent)
 		}))
 		h := newCRUDHarness(t, NewBucketNotificationResource(), client)
 
-		resp := h.delete(&bucketNotificationResourceModel{Bucket: types.StringValue("tf-test")})
+		resp := h.delete(&bucketNotificationResourceModel{
+			Bucket:              types.StringValue("tf-test"),
+			ExpectedBucketOwner: types.StringValue("123456789012"),
+		})
 
 		requireNoDiagnostics(t, resp.Diagnostics)
-		if gotMethod != http.MethodDelete || gotPath != "/tf-test" || !strings.Contains(gotQuery, "notification") {
-			t.Errorf("request = %s %s?%s, want DELETE /tf-test with notification query", gotMethod, gotPath, gotQuery)
+		if gotMethod != http.MethodDelete || gotPath != "/tf-test" || gotQuery != "notification=" {
+			t.Errorf("request = %s %s?%s, want DELETE /tf-test?notification=", gotMethod, gotPath, gotQuery)
+		}
+		if gotOwner != "123456789012" {
+			t.Errorf("x-amz-expected-bucket-owner = %q, want 123456789012", gotOwner)
 		}
 	})
 

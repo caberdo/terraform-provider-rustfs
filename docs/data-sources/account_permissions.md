@@ -3,17 +3,17 @@ page_title: "rustfs_account_permissions Data Source - rustfs"
 subcategory: ""
 description: |-
   Evaluate advisory permission checks for the credentials that sign the request (POST /rustfs/admin/v4/account/permissions).
-  RustFS 1.1.0 or later is required. The route is semantically a read: it uses POST only because the checks are carried in the request body, it changes nothing, and its answers are scoped to the signing credentials and never authorize a later operation. Decisions are allowed, denied or unknown; unknown usually means a dependency or target fact could not be evaluated. potential, when reported, is advisory and only applies to an unknown target.
-  The server accepts at most 128 checks and a JSON request body of at most 64 KiB (65536 bytes); the provider rejects larger configurations at plan time.
+  RustFS 1.1.0 or later is required. The route is semantically a read: it uses POST only because the checks are carried in the request body, it changes nothing, and its answers are scoped to the signing credentials and never authorize a later operation. Decisions are allowed, denied or unknown; unknown usually means a dependency or target fact could not be evaluated. RustFS 1.1.0 reports potential as an optional boolean; when a server reports another JSON shape the boolean potential stays null, potential_json carries the raw JSON value, and raw_json preserves the entire response.
+  The server accepts at most 128 checks and a JSON request body of at most 64 KiB (65536 bytes); the provider rejects larger configurations at plan time and also before sending the read.
 ---
 
 # rustfs_account_permissions Data Source
 
 Evaluate advisory permission checks for the credentials that sign the request (POST /rustfs/admin/v4/account/permissions).
 
-RustFS 1.1.0 or later is required. The route is semantically a read: it uses POST only because the checks are carried in the request body, it changes nothing, and its answers are scoped to the signing credentials and never authorize a later operation. Decisions are `allowed`, `denied` or `unknown`; `unknown` usually means a dependency or target fact could not be evaluated. `potential`, when reported, is advisory and only applies to an unknown target.
+RustFS 1.1.0 or later is required. The route is semantically a read: it uses POST only because the checks are carried in the request body, it changes nothing, and its answers are scoped to the signing credentials and never authorize a later operation. Decisions are `allowed`, `denied` or `unknown`; `unknown` usually means a dependency or target fact could not be evaluated. RustFS 1.1.0 reports `potential` as an optional boolean; when a server reports another JSON shape the boolean `potential` stays null, `potential_json` carries the raw JSON value, and `raw_json` preserves the entire response.
 
-The server accepts at most 128 checks and a JSON request body of at most 64 KiB (65536 bytes); the provider rejects larger configurations at plan time.
+The server accepts at most 128 checks and a JSON request body of at most 64 KiB (65536 bytes); the provider rejects larger configurations at plan time and also before sending the read.
 
 ## Example Usage
 
@@ -65,4 +65,5 @@ Read-Only:
 
 - `check` (String) Check name the server reported for this verdict.
 - `decision` (String) Server verdict: `allowed`, `denied` or `unknown`. The server defines the values, so this stays a string.
-- `potential` (Boolean) Optional advisory potential flag reported for an unknown target. Null when the server did not report it, never assumed false.
+- `potential` (Boolean) Optional advisory boolean potential reported for an unknown target. Null when the server did not report it or reported a non-boolean shape; `potential_json` carries the raw value.
+- `potential_json` (String) Raw JSON value of the server's optional `potential` field, when the server reported one (for example `true` or an object). Null when absent.

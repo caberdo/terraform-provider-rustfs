@@ -24,22 +24,24 @@ func init() {
 }
 
 // AccountPermissionResult is one entry of the permissions response. Decision
-// is the server's verdict: "allowed", "denied" or "unknown". Potential is only
-// reported for an unknown target and is nil otherwise; the server's own
-// advisory meaning is documented by RustFS and never authorizes an operation.
+// is the server's verdict: "allowed", "denied" or "unknown".
 //
+// RustFS 1.1.0 reports Potential as an optional boolean. Potential keeps the
+// decoded boolean when the value is boolean, and PotentialJSON keeps the raw
+// JSON value whenever the server reports one (boolean, string, object or
+// number) so a non-boolean shape is surfaced instead of silently dropped.
 // Check accepts the server's "id" field (RustFS calls each requested check by
-// its id) as well as "check" for future or compatible servers.
+// its id) as well as "check" and "name".
 type AccountPermissionResult struct {
-	Check     string `json:"check"`
-	Decision  string `json:"decision"`
-	Potential *bool  `json:"potential,omitempty"`
+	Check         string `json:"check"`
+	Decision      string `json:"decision"`
+	Potential     *bool  `json:"potential,omitempty"`
+	PotentialJSON string `json:"-"`
 }
 
 // UnmarshalJSON decodes one result, folding the server's "id" (the check
-// identifier), "check" and "name" spellings into Check. A potential value of a
-// different JSON shape is ignored here instead of failing the whole response;
-// RawJSON on the parent preserves it verbatim.
+// identifier), "check" and "name" spellings into Check and preserving the raw
+// potential value.
 func (r *AccountPermissionResult) UnmarshalJSON(data []byte) error {
 	var raw struct {
 		ID        string          `json:"id"`
@@ -62,7 +64,9 @@ func (r *AccountPermissionResult) UnmarshalJSON(data []byte) error {
 	r.Check = check
 	r.Decision = raw.Decision
 	r.Potential = nil
+	r.PotentialJSON = ""
 	if len(raw.Potential) > 0 && string(raw.Potential) != "null" {
+		r.PotentialJSON = string(raw.Potential)
 		var potential bool
 		if err := json.Unmarshal(raw.Potential, &potential); err == nil {
 			r.Potential = &potential
@@ -80,11 +84,42 @@ type AccountPermissions struct {
 	RawJSON string `json:"-"`
 }
 
+// UnmarshalJSON requires the response to carry a results array; an explicit
+// empty array is valid, while a missing or null results key is a decode error
+// instead of silently looking like zero checks.
+func (a *AccountPermissions) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Results json.RawMessage `json:"results"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if len(raw.Results) == 0 || string(raw.Results) == "null" {
+		return fmt.Errorf("response is missing the results array")
+	}
+
+	var results []AccountPermissionResult
+	if err := json.Unmarshal(raw.Results, &results); err != nil {
+		return fmt.Errorf("decode results: %w", err)
+	}
+	if results == nil {
+		results = []AccountPermissionResult{}
+	}
+	a.Results = results
+	return nil
+}
+
 // accountPermissionsBody is the request envelope. The checks are the caller's
 // own list, sent verbatim so a server that accepts richer check objects can
 // still be addressed through the same field.
 type accountPermissionsBody struct {
 	Checks []string `json:"checks"`
+}
+
+// accountPermissionsRequestBody encodes the request body once. JSON encoding
+// of a string slice cannot fail, so the error path is centralized here.
+func accountPermissionsRequestBody(checks []string) ([]byte, error) {
+	return json.Marshal(accountPermissionsBody{Checks: checks})
 }
 
 // GetAccountPermissions asks the server what the calling credentials may do
@@ -105,7 +140,7 @@ func (c *RustfsAdmin) GetAccountPermissions(ctx context.Context, checks []string
 		checks = []string{}
 	}
 
-	body, err := json.Marshal(accountPermissionsBody{Checks: checks})
+	body, err := accountPermissionsRequestBody(checks)
 	if err != nil {
 		return AccountPermissions{}, err
 	}
@@ -122,10 +157,4 @@ func (c *RustfsAdmin) GetAccountPermissions(ctx context.Context, checks []string
 	}
 	result.RawJSON = string(data)
 	return result, nil
-}
-
-// CheckAccountPermissions is an alias for GetAccountPermissions, matching the
-// route's check-oriented name.
-func (c *RustfsAdmin) CheckAccountPermissions(ctx context.Context, checks []string) (AccountPermissions, error) {
-	return c.GetAccountPermissions(ctx, checks)
 }

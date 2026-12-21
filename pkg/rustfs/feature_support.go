@@ -5,12 +5,12 @@ package rustfs
 
 import "context"
 
-// featureAvailable reports whether the cached server version is known and at
+// FeatureAvailable reports whether the cached server version is known and at
 // least the feature's minVersion. It is stricter than CheckFeature: when the
 // server version cannot be determined it returns false instead of making no
 // claim, so a caller with an idempotent legacy fallback can choose that
 // fallback without sending a request that may fail on an older server.
-func (c *RustfsAdmin) featureAvailable(ctx context.Context, feature Feature) bool {
+func (c *RustfsAdmin) FeatureAvailable(ctx context.Context, feature Feature) bool {
 	spec := featureSpecFor(feature)
 	if spec.minVersion == nil {
 		return true
@@ -19,8 +19,8 @@ func (c *RustfsAdmin) featureAvailable(ctx context.Context, feature Feature) boo
 	if err != nil {
 		return false
 	}
-	if err := c.CheckFeature(ctx, feature); err != nil {
+	if !version.AtLeast(*spec.minVersion) {
 		return false
 	}
-	return version.AtLeast(*spec.minVersion)
+	return c.CheckFeature(ctx, feature) == nil
 }

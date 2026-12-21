@@ -28,7 +28,9 @@ func TestGetVersionCheck(t *testing.T) {
 	if len(calls) != 1 {
 		t.Fatalf("version-check calls = %d, want 1", len(calls))
 	}
-	if check.CurrentVersion != "1.1.0" || check.LatestVersion == nil || *check.LatestVersion != "1.1.1" || !check.UpdateAvailable {
+	if check.CurrentVersion == nil || *check.CurrentVersion != "1.1.0" ||
+		check.LatestVersion == nil || *check.LatestVersion != "1.1.1" ||
+		check.UpdateAvailable == nil || !*check.UpdateAvailable {
 		t.Errorf("check = %+v", check)
 	}
 	if check.RawJSON != payload {
@@ -37,35 +39,51 @@ func TestGetVersionCheck(t *testing.T) {
 }
 
 func TestGetVersionCheckOptionalOmissions(t *testing.T) {
-	const payload = `{"current_version":"1.1.0","latest_version":null,"update_available":false}`
-	server := newFeatureRouteServer(t, "1.1.0", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, payload)
-	})
-
-	check, err := server.client.GetVersionCheck(context.Background())
-	if err != nil {
-		t.Fatalf("GetVersionCheck: %v", err)
+	cases := []struct {
+		name    string
+		payload string
+	}{
+		{name: "null latest", payload: `{"current_version":"1.1.0","latest_version":null,"update_available":false}`},
+		{name: "missing latest", payload: `{"current_version":"1.1.0","update_available":false}`},
+		{name: "omitted update_available", payload: `{"current_version":"1.1.0","latest_version":"1.2.0"}`},
+		{name: "omitted current_version", payload: `{"latest_version":"1.2.0","update_available":false}`},
+		{name: "empty object", payload: `{}`},
+		{name: "explicit nulls", payload: `{"current_version":null,"latest_version":null,"update_available":null}`},
 	}
-	if check.LatestVersion != nil {
-		t.Errorf("LatestVersion = %q, want nil", *check.LatestVersion)
-	}
-	if check.UpdateAvailable {
-		t.Error("UpdateAvailable = true, want false")
-	}
-	if check.RawJSON != payload {
-		t.Errorf("RawJSON = %q", check.RawJSON)
-	}
-
-	// A body without latest_version at all is also valid.
-	server = newFeatureRouteServer(t, "1.1.0", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, `{"current_version":"1.1.0","update_available":false}`)
-	})
-	check, err = server.client.GetVersionCheck(context.Background())
-	if err != nil {
-		t.Fatalf("GetVersionCheck without latest: %v", err)
-	}
-	if check.LatestVersion != nil {
-		t.Errorf("LatestVersion = %q, want nil", *check.LatestVersion)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newFeatureRouteServer(t, "1.1.0", func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, tc.payload)
+			})
+			check, err := server.client.GetVersionCheck(context.Background())
+			if err != nil {
+				t.Fatalf("GetVersionCheck: %v", err)
+			}
+			if check.RawJSON != tc.payload {
+				t.Errorf("RawJSON = %q", check.RawJSON)
+			}
+			switch tc.name {
+			case "null latest", "missing latest":
+				if check.LatestVersion != nil {
+					t.Errorf("LatestVersion = %q, want nil", *check.LatestVersion)
+				}
+				if check.UpdateAvailable == nil || *check.UpdateAvailable {
+					t.Errorf("UpdateAvailable = %v, want false", check.UpdateAvailable)
+				}
+			case "omitted update_available":
+				if check.UpdateAvailable != nil {
+					t.Errorf("UpdateAvailable = %v, want nil for omitted field", *check.UpdateAvailable)
+				}
+			case "omitted current_version":
+				if check.CurrentVersion != nil {
+					t.Errorf("CurrentVersion = %q, want nil for omitted field", *check.CurrentVersion)
+				}
+			case "empty object", "explicit nulls":
+				if check.CurrentVersion != nil || check.LatestVersion != nil || check.UpdateAvailable != nil {
+					t.Errorf("check = %+v, want all nil", check)
+				}
+			}
+		})
 	}
 }
 

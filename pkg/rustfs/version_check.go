@@ -25,16 +25,15 @@ func init() {
 
 // VersionCheck is the server's answer to GET /rustfs/admin/v3/version-check.
 //
-// CurrentVersion is the release the server is running. LatestVersion is the
-// newest release RustFS knows about and is nil when the server did not report
-// one (for example an offline build or a server that cannot reach its update
-// source). UpdateAvailable reports whether the server considers a newer release
-// available. RawJSON keeps the unmodified response so metadata a future server
-// adds stays available without a provider release.
+// RustFS 1.1.0 reports current_version, latest_version (nullable) and
+// update_available. Every typed field is a pointer so a field the server omits
+// or reports as null stays null in Terraform instead of becoming a fabricated
+// zero value. RawJSON keeps the unmodified response so metadata a future
+// server adds stays available without a provider release.
 type VersionCheck struct {
-	CurrentVersion  string  `json:"current_version"`
+	CurrentVersion  *string `json:"current_version"`
 	LatestVersion   *string `json:"latest_version"`
-	UpdateAvailable bool    `json:"update_available"`
+	UpdateAvailable *bool   `json:"update_available"`
 
 	RawJSON string `json:"-"`
 }

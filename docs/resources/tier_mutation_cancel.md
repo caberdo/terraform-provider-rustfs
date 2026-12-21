@@ -52,8 +52,8 @@ resource "rustfs_tier_mutation_cancel" "cancel_cold_update" {
 ### Read-Only
 
 - `id` (String) Resource identifier, `<tier>/<mutation_id>`.
-- `idle_millis` (Number) Idle time in milliseconds the server reported for the mutation. Null when no document was returned.
+- `idle_millis` (Number) Idle time in milliseconds the server reported for the mutation. Null when the server did not report it; an explicit server zero stays zero.
 - `kind` (String) Kind of tier mutation the server reported in its answer. Null when the server returned no document.
-- `progress_seq` (Number) Progress sequence the server reported for the mutation. Null when no document was returned.
+- `progress_seq` (Number) Progress sequence the server reported for the mutation. Null when the server did not report it; an explicit server zero stays zero.
 - `raw_json` (String) Raw JSON response the cancellation route returned. Empty when the server answered with no body.
 - `state` (String) State of the tier mutation the server reported after accepting cancellation, for example `cancelling`, `cancelled` or another state when cancellation was already terminal.

@@ -35,8 +35,8 @@ output "rustfs_version" {
 
 ### Read-Only
 
-- `current_version` (String) Version the RustFS server reports it is running, as reported by the server.
+- `current_version` (String) Version the RustFS server reports it is running, as reported by the server. Null when the server omits it.
 - `id` (String) Data source identifier, always `version-check`.
 - `latest_version` (String) Latest RustFS release the server knows about. Null when the server did not report one.
 - `raw_json` (String) Raw JSON response as returned by the version-check route, including any release metadata a newer server adds.
-- `update_available` (Boolean) Whether the server considers a newer RustFS release available.
+- `update_available` (Boolean) Whether the server considers a newer RustFS release available. Null when the server omits it.

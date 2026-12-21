@@ -117,11 +117,11 @@ func (r *TierMutationCancelResource) Schema(_ context.Context, _ resource.Schema
 			},
 			"progress_seq": schema.Int64Attribute{
 				Computed:    true,
-				Description: "Progress sequence the server reported for the mutation. Null when no document was returned.",
+				Description: "Progress sequence the server reported for the mutation. Null when the server did not report it; an explicit server zero stays zero.",
 			},
 			"idle_millis": schema.Int64Attribute{
 				Computed:    true,
-				Description: "Idle time in milliseconds the server reported for the mutation. Null when no document was returned.",
+				Description: "Idle time in milliseconds the server reported for the mutation. Null when the server did not report it; an explicit server zero stays zero.",
 			},
 			"raw_json": schema.StringAttribute{
 				Computed:    true,
@@ -263,13 +263,8 @@ func (r *TierMutationCancelResource) runCancel(ctx context.Context, plan *TierMu
 	plan.ID = types.StringValue(plan.Tier.ValueString() + "/" + plan.MutationID.ValueString())
 	plan.Kind = optionalNonEmptyString(result.Kind)
 	plan.State = optionalNonEmptyString(result.State)
-	if tierMutationHasDocument(result) {
-		plan.ProgressSeq = types.Int64Value(result.ProgressSeq)
-		plan.IdleMillis = types.Int64Value(result.IdleMillis)
-	} else {
-		plan.ProgressSeq = types.Int64Null()
-		plan.IdleMillis = types.Int64Null()
-	}
+	plan.ProgressSeq = int64PointerValue(result.ProgressSeq)
+	plan.IdleMillis = int64PointerValue(result.IdleMillis)
 	plan.RawJSON = types.StringValue(result.RawJSON)
 	return true
 }

@@ -311,11 +311,12 @@ func (r *BucketNotificationResource) Delete(ctx context.Context, req resource.De
 	}
 
 	bucket := data.Bucket.ValueString()
-	if serverSupportsFeature(ctx, &r.client.RustClient, rustfs.FeatureBucketNotificationDelete) {
+	if r.client.RustClient.FeatureAvailable(ctx, rustfs.FeatureBucketNotificationDelete) {
 		// RustFS 1.1.0 added a configuration-only DELETE that leaves the
 		// bucket and its objects untouched. It is idempotent when the
-		// configuration or the bucket is already gone.
-		err := r.client.RustClient.DeleteBucketNotificationConfig(ctx, bucket)
+		// configuration or the bucket is already gone. expected_bucket_owner
+		// is carried as the S3 x-amz-expected-bucket-owner header.
+		err := r.client.RustClient.DeleteBucketNotificationConfig(ctx, bucket, data.ExpectedBucketOwner.ValueString())
 		if err == nil {
 			return
 		}

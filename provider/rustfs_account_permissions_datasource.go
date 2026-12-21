@@ -15,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -50,16 +51,18 @@ type AccountPermissionsDataSourceModel struct {
 }
 
 type accountPermissionResultModel struct {
-	Check     types.String `tfsdk:"check"`
-	Decision  types.String `tfsdk:"decision"`
-	Potential types.Bool   `tfsdk:"potential"`
+	Check         types.String `tfsdk:"check"`
+	Decision      types.String `tfsdk:"decision"`
+	Potential     types.Bool   `tfsdk:"potential"`
+	PotentialJSON types.String `tfsdk:"potential_json"`
 }
 
 var accountPermissionResultObjectType = types.ObjectType{
 	AttrTypes: map[string]attr.Type{
-		"check":     types.StringType,
-		"decision":  types.StringType,
-		"potential": types.BoolType,
+		"check":          types.StringType,
+		"decision":       types.StringType,
+		"potential":      types.BoolType,
+		"potential_json": types.StringType,
 	},
 }
 
@@ -78,9 +81,11 @@ func (d *AccountPermissionsDataSource) Schema(_ context.Context, _ datasource.Sc
 		"checks are carried in the request body, it changes nothing, and its answers are scoped to the " +
 		"signing credentials and never authorize a later operation. Decisions are `allowed`, `denied` or " +
 		"`unknown`; `unknown` usually means a dependency or target fact could not be evaluated. " +
-		"`potential`, when reported, is advisory and only applies to an unknown target.\n\n" +
+		"RustFS 1.1.0 reports `potential` as an optional boolean; when a server reports another JSON shape " +
+		"the boolean `potential` stays null, `potential_json` carries the raw JSON value, and `raw_json` " +
+		"preserves the entire response.\n\n" +
 		"The server accepts at most 128 checks and a JSON request body of at most 64 KiB (65536 bytes); " +
-		"the provider rejects larger configurations at plan time."
+		"the provider rejects larger configurations at plan time and also before sending the read."
 	resp.Schema = schema.Schema{
 		Description:         "Evaluate advisory account permission checks",
 		MarkdownDescription: description,
@@ -115,8 +120,14 @@ func (d *AccountPermissionsDataSource) Schema(_ context.Context, _ datasource.Sc
 						},
 						"potential": schema.BoolAttribute{
 							Computed: true,
-							Description: "Optional advisory potential flag reported for an unknown target. " +
-								"Null when the server did not report it, never assumed false.",
+							Description: "Optional advisory boolean potential reported for an unknown target. " +
+								"Null when the server did not report it or reported a non-boolean shape; " +
+								"`potential_json` carries the raw value.",
+						},
+						"potential_json": schema.StringAttribute{
+							Computed: true,
+							Description: "Raw JSON value of the server's optional `potential` field, when the " +
+								"server reported one (for example `true` or an object). Null when absent.",
 						},
 					},
 				},
@@ -162,41 +173,12 @@ func (d *AccountPermissionsDataSource) ValidateConfig(ctx context.Context, req d
 	if checks == nil {
 		return
 	}
-	if len(checks) > accountPermissionsMaxChecks {
-		resp.Diagnostics.AddAttributeError(
-			path.Root("checks"),
-			"Too many account permission checks",
-			fmt.Sprintf("RustFS accepts at most %d permission checks per request; got %d. Split the checks "+
-				"across smaller rustfs_account_permissions data sources.", accountPermissionsMaxChecks, len(checks)),
-		)
-		return
-	}
-
-	body, err := json.Marshal(struct {
-		Checks []string `json:"checks"`
-	}{Checks: checks})
-	if err != nil {
-		resp.Diagnostics.AddAttributeError(
-			path.Root("checks"),
-			"Invalid account permission checks",
-			"Could not encode the permission check request: "+err.Error(),
-		)
-		return
-	}
-	if len(body) > accountPermissionsMaxBodyBytes {
-		resp.Diagnostics.AddAttributeError(
-			path.Root("checks"),
-			"Account permission request body is too large",
-			fmt.Sprintf("RustFS accepts a JSON request body of at most 64 KiB (%d bytes); the marshaled "+
-				"checks are %d bytes. Shorten the check strings or split them across data sources.",
-				accountPermissionsMaxBodyBytes, len(body)),
-		)
-	}
+	validateAccountPermissionChecks(checks, &resp.Diagnostics)
 }
 
-// ChecksAsStrings extracts the configured check list. It returns nil when an
-// element is not yet known so plan-time validation can defer to apply instead
-// of rejecting an incomplete configuration.
+// accountPermissionChecksAsStrings extracts the configured check list. It
+// returns nil when an element is not yet known so plan-time validation can
+// defer to apply instead of rejecting an incomplete configuration.
 func accountPermissionChecksAsStrings(list types.List) []string {
 	values := list.Elements()
 	checks := make([]string, 0, len(values))
@@ -210,6 +192,49 @@ func accountPermissionChecksAsStrings(list types.List) []string {
 	return checks
 }
 
+// accountPermissionsRequestBody centralizes request-body encoding for the
+// plan-time size check and the Read-side guard.
+func accountPermissionsRequestBody(checks []string) ([]byte, error) {
+	return json.Marshal(struct {
+		Checks []string `json:"checks"`
+	}{Checks: checks})
+}
+
+// validateAccountPermissionChecks enforces the 128-check and 64 KiB body
+// limits shared by ValidateConfig and Read. It returns true when the request
+// fits the server limits.
+func validateAccountPermissionChecks(checks []string, diagnostics *diag.Diagnostics) bool {
+	if len(checks) > accountPermissionsMaxChecks {
+		diagnostics.AddAttributeError(
+			path.Root("checks"),
+			"Too many account permission checks",
+			fmt.Sprintf("RustFS accepts at most %d permission checks per request; got %d. Split the checks "+
+				"across smaller rustfs_account_permissions data sources.", accountPermissionsMaxChecks, len(checks)),
+		)
+		return false
+	}
+	body, err := accountPermissionsRequestBody(checks)
+	if err != nil {
+		diagnostics.AddAttributeError(
+			path.Root("checks"),
+			"Invalid account permission checks",
+			"Could not encode the permission check request: "+err.Error(),
+		)
+		return false
+	}
+	if len(body) > accountPermissionsMaxBodyBytes {
+		diagnostics.AddAttributeError(
+			path.Root("checks"),
+			"Account permission request body is too large",
+			fmt.Sprintf("RustFS accepts a JSON request body of at most 64 KiB (%d bytes); the marshaled "+
+				"checks are %d bytes. Shorten the check strings or split them across data sources.",
+				accountPermissionsMaxBodyBytes, len(body)),
+		)
+		return false
+	}
+	return true
+}
+
 func (d *AccountPermissionsDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var config AccountPermissionsDataSourceModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
@@ -220,6 +245,9 @@ func (d *AccountPermissionsDataSource) Read(ctx context.Context, req datasource.
 	checks := accountPermissionChecksAsStrings(config.Checks)
 	if checks == nil {
 		checks = []string{}
+	}
+	if !validateAccountPermissionChecks(checks, &resp.Diagnostics) {
+		return
 	}
 
 	permissions, err := d.client.RustClient.GetAccountPermissions(ctx, checks)
@@ -244,9 +272,10 @@ func (d *AccountPermissionsDataSource) Read(ctx context.Context, req datasource.
 	results := make([]accountPermissionResultModel, 0, len(permissions.Results))
 	for _, result := range permissions.Results {
 		model := accountPermissionResultModel{
-			Check:     types.StringValue(result.Check),
-			Decision:  types.StringValue(result.Decision),
-			Potential: types.BoolNull(),
+			Check:         types.StringValue(result.Check),
+			Decision:      types.StringValue(result.Decision),
+			Potential:     types.BoolNull(),
+			PotentialJSON: optionalNonEmptyString(result.PotentialJSON),
 		}
 		if result.Potential != nil {
 			model.Potential = types.BoolValue(*result.Potential)

@@ -132,6 +132,27 @@ func TestVersionCheckDataSourceRead(t *testing.T) {
 		}
 	})
 
+	t.Run("omitted fields stay null", func(t *testing.T) {
+		client, _ := routedClient(t,
+			requestRoute{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.1.0"}`},
+			requestRoute{method: http.MethodGet, pathContains: "version-check", status: http.StatusOK, body: `{}`},
+		)
+		d := NewVersionCheckDataSource().(*VersionCheckDataSource)
+		d.client = client
+		resp := readVersionCheck(t, d, dataSourceSchemaOf(t, d))
+		requireNoDiagnostics(t, resp.Diagnostics)
+		var got VersionCheckDataSourceModel
+		if diags := resp.State.Get(context.Background(), &got); diags.HasError() {
+			t.Fatalf("state: %v", diags)
+		}
+		if !got.CurrentVersion.IsNull() || !got.LatestVersion.IsNull() || !got.UpdateAvailable.IsNull() {
+			t.Errorf("omitted fields must be null, got %+v", got)
+		}
+		if got.RawJSON.ValueString() != `{}` {
+			t.Errorf("raw_json = %q", got.RawJSON.ValueString())
+		}
+	})
+
 	t.Run("unsupported route on 1.1.0", func(t *testing.T) {
 		client, rec := routedClient(t,
 			requestRoute{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.1.0"}`},
@@ -168,10 +189,9 @@ func TestVersionCheckDataSourceRead(t *testing.T) {
 }
 
 func TestAccVersionCheckDataSource(t *testing.T) {
+	testAccSkipUnlessServerVersion(t, rustfs.Version{Major: 1, Minor: 1, Patch: 0})
 	resource.Test(t, resource.TestCase{
-		PreCheck: func() {
-			testAccSkipUnlessServerVersion(t, rustfs.Version{Major: 1, Minor: 1, Patch: 0})
-		},
+		PreCheck:                 func() { testAccPreCheck(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{

@@ -190,6 +190,48 @@ func TestResetNotificationTargetCanonicalErrorNotHidden(t *testing.T) {
 	}
 }
 
+func TestResetNotificationTargetMissingTargetNotFoundIsIdempotent(t *testing.T) {
+	for _, code := range []string{"NoSuchTarget", "TargetNotFound", "NoSuchNotificationTarget"} {
+		t.Run(code, func(t *testing.T) {
+			client := newNotificationTargetTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/rustfs/admin/v3/healthinfo" {
+					_, _ = w.Write([]byte(`{"version":"refs/tags/1.1.0"}`))
+					return
+				}
+				if strings.HasSuffix(r.URL.Path, "/reset") {
+					t.Error("canonical missing-target NotFound must not fall back to /reset")
+				}
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`<Error><Code>` + code + `</Code><Message>target not found</Message></Error>`))
+			})
+			if err := client.ResetNotificationTarget(context.Background(), "amqp", "gone"); err != nil {
+				t.Fatalf("ResetNotificationTarget(%s) = %v, want nil", code, err)
+			}
+		})
+	}
+}
+
+func TestResetNotificationTargetOtherNotFoundIsReported(t *testing.T) {
+	client := newNotificationTargetTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/rustfs/admin/v3/healthinfo" {
+			_, _ = w.Write([]byte(`{"version":"refs/tags/1.1.0"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`<Error><Code>AccessDenied</Code><Message>no access</Message></Error>`))
+	})
+	if err := client.ResetNotificationTarget(context.Background(), "amqp", "primary"); !strings.Contains(errString(err), "no access") {
+		t.Fatalf("err = %v, want structured non-missing NotFound error", err)
+	}
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
 func TestResetNotificationTargetEscapesSegments(t *testing.T) {
 	var requestPath string
 	client := newNotificationTargetTestServer(t, func(w http.ResponseWriter, r *http.Request) {

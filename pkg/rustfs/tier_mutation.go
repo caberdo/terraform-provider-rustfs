@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -53,16 +54,17 @@ func init() {
 // compatible server still maps onto the typed fields. RawJSON always keeps the
 // unmodified response.
 //
-// Present is false when the server answered 2xx with an empty body; callers
-// must not invent zeros for fields of an absent document.
+// ProgressSeq and IdleMillis are pointers so an omitted or null field stays
+// absent instead of becoming a fabricated zero; an explicit server zero is a
+// non-nil pointer to 0.
 type TierMutation struct {
 	Present     bool
 	MutationID  string
 	Tier        string
 	Kind        string
 	State       string
-	ProgressSeq int64
-	IdleMillis  int64
+	ProgressSeq *int64
+	IdleMillis  *int64
 
 	RawJSON string
 }
@@ -76,14 +78,14 @@ func (m *TierMutation) UnmarshalJSON(data []byte) error {
 	}
 
 	*m = TierMutation{
-		Present:    true,
-		MutationID: firstJSONString(fields, "mutationId", "mutation_id", "id"),
-		Tier:       firstJSONString(fields, "tier", "tierName", "tier_name"),
-		Kind:       firstJSONString(fields, "kind", "operation", "op"),
-		State:      firstJSONString(fields, "state", "status"),
+		Present:     true,
+		MutationID:  firstJSONString(fields, "mutationId", "mutation_id", "id"),
+		Tier:        firstJSONString(fields, "tier", "tierName", "tier_name"),
+		Kind:        firstJSONString(fields, "kind", "operation", "op"),
+		State:       firstJSONString(fields, "state", "status"),
+		ProgressSeq: firstJSONInt64(fields, "progressSeq", "progress_seq"),
+		IdleMillis:  firstJSONInt64(fields, "idleMillis", "idle_millis"),
 	}
-	m.ProgressSeq = firstJSONInt64(fields, "progressSeq", "progress_seq")
-	m.IdleMillis = firstJSONInt64(fields, "idleMillis", "idle_millis")
 	return nil
 }
 
@@ -101,7 +103,7 @@ func firstJSONString(fields map[string]json.RawMessage, names ...string) string 
 	return ""
 }
 
-func firstJSONInt64(fields map[string]json.RawMessage, names ...string) int64 {
+func firstJSONInt64(fields map[string]json.RawMessage, names ...string) *int64 {
 	for _, name := range names {
 		raw, ok := fields[name]
 		if !ok || len(raw) == 0 || string(raw) == "null" {
@@ -109,13 +111,13 @@ func firstJSONInt64(fields map[string]json.RawMessage, names ...string) int64 {
 		}
 		var value int64
 		if err := json.Unmarshal(raw, &value); err == nil {
-			return value
+			return &value
 		}
-		if text, err := strconv.ParseInt(string(bytes.Trim(raw, `"`)), 10, 64); err == nil {
-			return text
+		if parsed, err := strconv.ParseInt(string(bytes.Trim(raw, `"`)), 10, 64); err == nil {
+			return &parsed
 		}
 	}
-	return 0
+	return nil
 }
 
 // GetTierMutation reads the latest active tier mutation for a tier
@@ -151,6 +153,13 @@ func (c *RustfsAdmin) tierMutationRequest(ctx context.Context, method, relPath s
 
 	resp, err := c.doRequest(ctx, RequestData{Method: method, RelPath: relPath})
 	if err != nil {
+		// Once the version gate has passed, a 404 is a missing mutation even
+		// when the server sends no structured error code; it must not be
+		// rewritten into an unsupported-feature diagnostic.
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+			return TierMutation{}, err
+		}
 		return TierMutation{}, c.featureErrorPreservingCode(ctx, err, feature)
 	}
 	defer drainClose(resp)

@@ -3,17 +3,27 @@ page_title: "rustfs_replication_metadata_repair Resource - rustfs"
 subcategory: ""
 description: |-
   Run one RustFS replication metadata repair.
-  RustFS 1.1.0 or later is required (POST /rustfs/admin/v3/replication/legacy-metadata, POST /rustfs/admin/v3/replication/replica-tags/{bucket} or POST /rustfs/admin/v3/replication/replica-metadata/{bucket}). The operations are destructive: they rewrite replica metadata or tags on the replication target. confirm must repeat the target of the operation (legacy_metadata, or the bucket for the bucket-scoped operations) and a mismatch sends no request.
-  The resource is a one-shot action, not managed state. Create sends the repair once and records the server's answer; it does not wait for an asynchronous job or poll. Read only echoes the recorded result and never sends a repair request. Delete does nothing on the server because a repair cannot be undone. Every configurable attribute forces replacement, and changing triggers runs the same repair once more only when deliberately changed. The request is not retried automatically. Evidence-based routes need evidence signed by the operator's own records; the provider never fabricates signatures and forwards only the fields that are set.
+  RustFS 1.1.0 or later is required. The operations are destructive: they rewrite replica metadata or tags on the replication target. confirm must repeat the safety target (legacy_metadata for the legacy operation, or the exact bucket for replica_tags and replica_metadata); a missing, empty or mismatched confirm fails validation and sends no request.
+  Routes on RustFS 1.1.0:
+  legacy_metadata → POST /rustfs/admin/v3/replication/legacy-metadata with required query bucket, key, arn and versionId (from version_id). evidence_json is an optional operator-supplied LegacyReplicaRepairEvidence JSON object; when omitted the request carries no body (the legacy repair without audited evidence).replica_tags → POST /rustfs/admin/v3/replication/replica-tags/{bucket} with required operator-supplied ReplicaTagRepairRequest JSON in evidence_json.replica_metadata → POST /rustfs/admin/v3/replication/replica-metadata/{bucket} with required operator-supplied LegacyReplicaRepairEvidence JSON in evidence_json.
+  When evidence_json is sent the provider forwards the exact bytes, computes x-rustfs-replication-evidence-sha256 from those bytes, and signs the request so the SigV4 SignedHeaders cover that digest header. The provider never fabricates evidence or signatures and never retries, polls or loops. version_id reports the target version returned in the x-amz-version-id response header for the signed replica routes.
+  The resource is a one-shot action, not managed state: Read only echoes the recorded result, Delete does nothing on the server, and every configurable attribute forces replacement. Change triggers to deliberately run the same repair once more.
 ---
 
 # rustfs_replication_metadata_repair Resource
 
 Run one RustFS replication metadata repair.
 
-RustFS 1.1.0 or later is required (`POST /rustfs/admin/v3/replication/legacy-metadata`, `POST /rustfs/admin/v3/replication/replica-tags/{bucket}` or `POST /rustfs/admin/v3/replication/replica-metadata/{bucket}`). The operations are destructive: they rewrite replica metadata or tags on the replication target. `confirm` must repeat the target of the operation (`legacy_metadata`, or the `bucket` for the bucket-scoped operations) and a mismatch sends no request.
+RustFS 1.1.0 or later is required. The operations are destructive: they rewrite replica metadata or tags on the replication target. `confirm` must repeat the safety target (`legacy_metadata` for the legacy operation, or the exact `bucket` for `replica_tags` and `replica_metadata`); a missing, empty or mismatched `confirm` fails validation and sends no request.
 
-The resource is a one-shot action, not managed state. Create sends the repair once and records the server's answer; it does not wait for an asynchronous job or poll. Read only echoes the recorded result and never sends a repair request. Delete does nothing on the server because a repair cannot be undone. Every configurable attribute forces replacement, and changing `triggers` runs the same repair once more only when deliberately changed. The request is not retried automatically. Evidence-based routes need evidence signed by the operator's own records; the provider never fabricates signatures and forwards only the fields that are set.
+Routes on RustFS 1.1.0:
+- `legacy_metadata` → `POST /rustfs/admin/v3/replication/legacy-metadata` with required query `bucket`, `key`, `arn` and `versionId` (from `version_id`). `evidence_json` is an optional operator-supplied `LegacyReplicaRepairEvidence` JSON object; when omitted the request carries no body (the legacy repair without audited evidence).
+- `replica_tags` → `POST /rustfs/admin/v3/replication/replica-tags/{bucket}` with required operator-supplied `ReplicaTagRepairRequest` JSON in `evidence_json`.
+- `replica_metadata` → `POST /rustfs/admin/v3/replication/replica-metadata/{bucket}` with required operator-supplied `LegacyReplicaRepairEvidence` JSON in `evidence_json`.
+
+When `evidence_json` is sent the provider forwards the exact bytes, computes `x-rustfs-replication-evidence-sha256` from those bytes, and signs the request so the SigV4 SignedHeaders cover that digest header. The provider never fabricates evidence or signatures and never retries, polls or loops. `version_id` reports the target version returned in the `x-amz-version-id` response header for the signed replica routes.
+
+The resource is a one-shot action, not managed state: Read only echoes the recorded result, Delete does nothing on the server, and every configurable attribute forces replacement. Change `triggers` to deliberately run the same repair once more.
 
 ## Example Usage
 
@@ -22,31 +32,72 @@ The resource is a one-shot action, not managed state. Create sends the repair on
 # or later). A repair rewrites replica metadata or tags on the replication
 # target and cannot be undone.
 #
-# confirm must repeat the target of the operation: legacy_metadata for the
-# non-bucket-scoped legacy repair, or the exact bucket for replica_tags and
-# replica_metadata. A mismatch sends no request.
+# confirm must repeat the safety target: legacy_metadata for the legacy
+# operation, or the exact bucket for replica_tags and replica_metadata. A
+# missing, empty or mismatched value sends no request.
+#
+# The provider forwards evidence_json byte-for-byte, computes
+# x-rustfs-replication-evidence-sha256 from those bytes and signs the request
+# so SigV4 covers that header. It never fabricates evidence or signatures.
 #
 # This is a one-shot action resource. Read only echoes the recorded result and
 # never resends the repair; Delete does nothing on the server. Every attribute
 # forces replacement, and changing a trigger deliberately runs the same repair
-# once more. The provider never fabricates evidence signatures.
-resource "rustfs_replication_metadata_repair" "legacy_preview" {
-  operation = "legacy_metadata"
-  confirm   = "legacy_metadata"
-  dry_run   = true
+# once more.
+resource "rustfs_replication_metadata_repair" "legacy_metadata" {
+  operation  = "legacy_metadata"
+  bucket     = "photos"
+  key        = "uploads/image.jpg"
+  arn        = "arn:rustfs:replication:us-east-1:peer:photos"
+  version_id = "4a1c2b3c-4d5e-6f70-8a9b-0c1d2e3f4a5b"
+  confirm    = "legacy_metadata"
+
+  # Optional operator-supplied LegacyReplicaRepairEvidence JSON object. Omit
+  # evidence_json to send no body (legacy repair without audited evidence).
+  # evidence_json = jsonencode({ ... })
 
   triggers = {
     ticket = "OPS-2042"
   }
 }
 
+# Signed replica tag repair. RustFS 1.1.0 expects a ReplicaTagRepairRequest
+# JSON object in evidence_json.
 # resource "rustfs_replication_metadata_repair" "replica_tags" {
 #   operation = "replica_tags"
 #   bucket    = "photos"
 #   confirm   = "photos"
 #
+#   evidence_json = jsonencode({
+#     key               = "uploads/image.jpg"
+#     version_id        = "4a1c2b3c-4d5e-6f70-8a9b-0c1d2e3f4a5b"
+#     etag              = "\"abc\""
+#     tagging_timestamp = "2026-10-19T06:31:51Z"
+#     tags              = [{ key = "env", value = "prod" }]
+#   })
+#
 #   triggers = {
 #     ticket = "OPS-2043"
+#   }
+# }
+
+# Signed audited replica metadata repair. RustFS 1.1.0 expects a
+# LegacyReplicaRepairEvidence JSON object in evidence_json.
+# resource "rustfs_replication_metadata_repair" "replica_metadata" {
+#   operation = "replica_metadata"
+#   bucket    = "photos"
+#   confirm   = "photos"
+#
+#   evidence_json = jsonencode({
+#     key            = "uploads/image.jpg"
+#     source_release = "1.0.5"
+#     source         = { ... }
+#     target         = { ... }
+#     repair         = { kind = "tags", source_tag_request_id = "...", source_tagging_timestamp = "..." }
+#   })
+#
+#   triggers = {
+#     ticket = "OPS-2044"
 #   }
 # }
 ```
@@ -56,19 +107,21 @@ resource "rustfs_replication_metadata_repair" "legacy_preview" {
 
 ### Required
 
-- `confirm` (String) Safety interlock: must repeat `legacy_metadata` for the legacy operation, or the exact `bucket` for `replica_tags` and `replica_metadata`. A mismatch fails validation and sends no request.
-- `operation` (String) Repair operation to run: `legacy_metadata` (legacy replica metadata repair, not bucket-scoped), `replica_tags` (signed replica tag repair for `bucket`) or `replica_metadata` (signed audited replica metadata repair for `bucket`).
+- `bucket` (String) Bucket the repair targets. Required for every operation: the legacy route takes it as the `bucket` query parameter and the signed routes take it as a path segment.
+- `confirm` (String) Safety interlock: must repeat `legacy_metadata` for the legacy operation, or the exact `bucket` for `replica_tags` and `replica_metadata`. A null, empty or mismatched value fails validation and sends no request.
+- `operation` (String) Repair operation to run: `legacy_metadata` (legacy replica metadata repair with query-addressed object), `replica_tags` (signed replica tag repair for `bucket`) or `replica_metadata` (signed audited replica metadata repair for `bucket`).
 
 ### Optional
 
-- `bucket` (String) Bucket the repair targets. Required for `replica_tags` and `replica_metadata`; must be omitted for `legacy_metadata`, which is not bucket-scoped.
-- `dry_run` (Boolean) When set, ask the server for a dry run instead of applying the repair where the route supports it. Omitted when unset. Server support must be confirmed by a probe before relying on it; the server may reject the field with InvalidRequest.
-- `prefix` (String) Optional key prefix to narrow the repair. Omitted when unset. Server support must be confirmed by a probe before relying on it.
+- `arn` (String) Replication target ARN for the `legacy_metadata` query. Required and non-empty for `legacy_metadata`; must be omitted for `replica_tags` and `replica_metadata`.
+- `evidence_json` (String) Operator-supplied JSON evidence or repair document forwarded byte-for-byte as the POST body. Required for `replica_tags` (`ReplicaTagRepairRequest`) and `replica_metadata` (`LegacyReplicaRepairEvidence`); optional for `legacy_metadata` (omit to send no body). Must be a JSON object when set. The provider computes the evidence SHA-256 header and signs it; it never fabricates evidence or signatures.
+- `key` (String) Object key for the `legacy_metadata` query. Required and non-empty for `legacy_metadata`; must be omitted for `replica_tags` and `replica_metadata`, whose object facts live in `evidence_json`.
 - `triggers` (Map of String) Arbitrary values that are not sent to the server. Change one to run the same repair once more; without a change Terraform does not repeat it.
+- `version_id` (String) Source object version id for the `legacy_metadata` query (`versionId` on the wire). Required and non-empty for `legacy_metadata`; must be omitted for `replica_tags` and `replica_metadata`, where it is computed from the `x-amz-version-id` response header when the server reports one.
 
 ### Read-Only
 
-- `id` (String) Resource identifier derived from the operation and bucket or `legacy_metadata`.
+- `id` (String) Resource identifier, `<operation>/<bucket>`.
 - `job_id` (String) Job or operation identifier the server returned, when it reported one. Null when the server returned no identifier; the request is not polled.
 - `outcome` (String) Outcome or result the server reported for the repair, when present. Null when the server returned no outcome.
 - `raw_json` (String) Raw response body the repair route returned, including fields the provider does not model. Empty when the server returned no body.

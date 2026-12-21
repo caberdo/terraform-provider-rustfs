@@ -756,4 +756,21 @@ func TestNotificationTargetResourceCanonicalDelete(t *testing.T) {
 		requireNoDiagnostics(t, resp.Diagnostics)
 		rec.assertRequest(t, "DELETE /rustfs/admin/v3/target/notify_webhook/tf-test/reset")
 	})
+
+	t.Run("1.1.0 structured missing-target NotFound is idempotent", func(t *testing.T) {
+		client, rec := routedClient(t,
+			requestRoute{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.1.0"}`},
+			requestRoute{method: http.MethodDelete, pathContains: "/target/notify_webhook/tf-test", status: http.StatusNotFound, body: s3ErrorXML("NoSuchTarget", "target not found")},
+		)
+		h := newCRUDHarness(t, NewNotificationTargetResource(), client)
+
+		resp := h.delete(&notificationTargetResourceModel{
+			TargetType: types.StringValue("notify_webhook"),
+			TargetName: types.StringValue("tf-test"),
+		})
+
+		requireNoDiagnostics(t, resp.Diagnostics)
+		rec.assertRequest(t, "DELETE /rustfs/admin/v3/target/notify_webhook/tf-test")
+		rec.assertNoRequest(t, "/reset")
+	})
 }

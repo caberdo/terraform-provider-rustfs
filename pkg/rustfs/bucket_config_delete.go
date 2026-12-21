@@ -37,41 +37,43 @@ func init() {
 // DeleteBucketNotificationConfig removes a bucket's notification
 // configuration without deleting the bucket or its objects
 // (DELETE /{bucket}?notification on RustFS 1.1.0 or later). It is an S3 data
-// plane request signed with the same credentials as the admin routes. The
+// plane request signed with the S3 service scope, not the admin scope. An
+// optional expected bucket owner is sent as x-amz-expected-bucket-owner. The
 // request is not retried so a transient failure cannot replay a delete.
-func (c *RustfsAdmin) DeleteBucketNotificationConfig(ctx context.Context, bucket string) error {
-	return c.deleteBucketConfig(ctx, bucket, "notification", FeatureBucketNotificationDelete)
+func (c *RustfsAdmin) DeleteBucketNotificationConfig(ctx context.Context, bucket string, expectedBucketOwner ...string) error {
+	owner := ""
+	if len(expectedBucketOwner) > 0 {
+		owner = expectedBucketOwner[0]
+	}
+	return c.deleteBucketConfig(ctx, bucket, "notification", FeatureBucketNotificationDelete, owner)
 }
 
 // DeleteBucketLoggingConfig disables access logging for a bucket without
 // deleting the bucket or its objects (DELETE /{bucket}?logging on RustFS 1.1.0
-// or later). The request is not retried.
+// or later). It uses the S3 data plane signing scope. The request is not
+// retried.
 func (c *RustfsAdmin) DeleteBucketLoggingConfig(ctx context.Context, bucket string) error {
-	return c.deleteBucketConfig(ctx, bucket, "logging", FeatureBucketLoggingDelete)
+	return c.deleteBucketConfig(ctx, bucket, "logging", FeatureBucketLoggingDelete, "")
 }
 
-// DeleteBucketNotificationConfiguration is an alias for
-// DeleteBucketNotificationConfig using the S3 API's configuration spelling.
-func (c *RustfsAdmin) DeleteBucketNotificationConfiguration(ctx context.Context, bucket string) error {
-	return c.DeleteBucketNotificationConfig(ctx, bucket)
-}
-
-// DeleteBucketLogging is an alias for DeleteBucketLoggingConfig using the S3
-// API operation spelling.
-func (c *RustfsAdmin) DeleteBucketLogging(ctx context.Context, bucket string) error {
-	return c.DeleteBucketLoggingConfig(ctx, bucket)
-}
-
-func (c *RustfsAdmin) deleteBucketConfig(ctx context.Context, bucket, subresource string, feature Feature) error {
+func (c *RustfsAdmin) deleteBucketConfig(ctx context.Context, bucket, subresource string, feature Feature, expectedBucketOwner string) error {
 	if err := c.CheckFeature(ctx, feature); err != nil {
 		return err
 	}
 
-	reqData := RequestData{
-		Method:  http.MethodDelete,
-		RelPath: url.PathEscape(bucket) + "?" + subresource,
+	headers := http.Header{}
+	if expectedBucketOwner != "" {
+		headers.Set("x-amz-expected-bucket-owner", expectedBucketOwner)
 	}
-	resp, err := c.DoDirectRequest(ctx, reqData)
+	// The bucket-configuration deletes are S3 data plane routes, so they are
+	// signed with the S3 service scope (us-east-1, matching the provider's S3
+	// client) instead of the admin client's historical us-east-01 scope.
+	s3Client := c.ForService(ServiceS3)
+	resp, err := s3Client.Do(ctx, RequestData{
+		Method:        http.MethodDelete,
+		RelPath:       url.PathEscape(bucket) + "?" + subresource,
+		CustomHeaders: headers,
+	})
 	if err != nil {
 		return c.featureErrorPreservingCode(ctx, err, feature)
 	}

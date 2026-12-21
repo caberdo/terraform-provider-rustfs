@@ -6,6 +6,7 @@ package rustfs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -102,11 +103,12 @@ func (c *RustfsAdmin) SetNotificationTarget(ctx context.Context, targetType, tar
 // route exists, so the provider sends the canonical delete when the cached
 // server version confirms 1.1.0 or later and falls back to .../reset when it
 // does not (including when the version cannot be determined). A missing target
-// is answered 200 by both spellings, so the method stays idempotent.
+// is answered 200 by both spellings; a structured missing-target NotFound from
+// the canonical route is also treated as success so destroy stays idempotent.
 func (c *RustfsAdmin) ResetNotificationTarget(ctx context.Context, targetType, targetName string) error {
 	relPath := fmt.Sprintf("target/%s/%s", url.PathEscape(targetType), url.PathEscape(targetName))
 
-	if c.featureAvailable(ctx, FeatureNotificationTargetDelete) {
+	if c.FeatureAvailable(ctx, FeatureNotificationTargetDelete) {
 		resp, err := c.doRequest(ctx, RequestData{Method: http.MethodDelete, RelPath: relPath})
 		if err == nil {
 			defer drainClose(resp)
@@ -114,6 +116,9 @@ func (c *RustfsAdmin) ResetNotificationTarget(ctx context.Context, targetType, t
 		}
 		mapped := c.featureErrorPreservingCode(ctx, err, FeatureNotificationTargetDelete)
 		if !IsUnsupportedFeature(mapped) {
+			if isNotificationTargetNotFound(mapped) {
+				return nil
+			}
 			return mapped
 		}
 		// An unconfirmed route (unknown server version that answers 404/501)
@@ -130,4 +135,20 @@ func (c *RustfsAdmin) ResetNotificationTarget(ctx context.Context, targetType, t
 	}
 	defer drainClose(resp)
 	return nil
+}
+
+// isNotificationTargetNotFound reports whether err is the canonical delete's
+// structured "target does not exist" answer. The canonical route is only
+// probed after the 1.1.0 feature gate passes, so a 404 with one of the server's
+// missing-target codes still means the destroy goal state is reached.
+func isNotificationTargetNotFound(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound {
+		return false
+	}
+	switch apiErr.Code {
+	case "NoSuchTarget", "TargetNotFound", "NoSuchNotificationTarget", "XMinioAdminNoSuchTarget", "NoSuchKey", "NotFound":
+		return true
+	}
+	return false
 }

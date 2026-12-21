@@ -54,8 +54,8 @@ output "tier_mutation_state" {
 ### Read-Only
 
 - `id` (String) Data source identifier, `<tier>/<mutation_id>` when a mutation was returned.
-- `idle_millis` (Number) Idle time in milliseconds the server reports for the mutation. Null when the server returned no mutation document.
-- `kind` (String) Kind of tier mutation the server reports, for example `add`, `edit`, `remove` or `clear`. Null when the server returned no mutation document.
-- `progress_seq` (Number) Progress sequence the server reports for the mutation. Null when the server returned no mutation document.
+- `idle_millis` (Number) Idle time in milliseconds the server reports for the mutation. Null when the server did not report it; an explicit server zero stays zero.
+- `kind` (String) Kind of tier mutation the server reports, for example `add`, `edit`, `remove` or `clear`. Null when the server did not report it.
+- `progress_seq` (Number) Progress sequence the server reports for the mutation. Null when the server did not report it; an explicit server zero stays zero.
 - `raw_json` (String) Raw JSON response as returned by the tier mutation route. Preserves fields a newer server adds.
-- `state` (String) State of the tier mutation as the server reports it, for example `scanning`, `cancelling`, `committed` or `aborted`. Null when the server returned no mutation document.
+- `state` (String) State of the tier mutation as the server reports it, for example `scanning`, `cancelling`, `committed` or `aborted`. Null when the server did not report it.

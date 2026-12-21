@@ -67,7 +67,7 @@ func TestPermissionsDataSourceSchema(t *testing.T) {
 	if !ok || !results.Computed {
 		t.Fatalf("results must be a computed nested list: %+v", sch.Attributes["results"])
 	}
-	for _, name := range []string{"check", "decision", "potential"} {
+	for _, name := range []string{"check", "decision", "potential", "potential_json"} {
 		attr, ok := results.NestedObject.Attributes[name]
 		if !ok || !attr.IsComputed() || attr.GetDescription() == "" {
 			t.Errorf("results.%s must be computed with a description: %+v", name, attr)
@@ -193,7 +193,8 @@ func TestPermissionsDataSourceRead(t *testing.T) {
 	const payload = `{"results":[` +
 		`{"id":"s3:ListBucket","decision":"allowed"},` +
 		`{"id":"s3:GetObject","decision":"denied"},` +
-		`{"id":"s3:PutObject","decision":"unknown","potential":true}` +
+		`{"id":"s3:PutObject","decision":"unknown","potential":true},` +
+		`{"id":"s3:GetObjectAcl","decision":"unknown","potential":{"would":"allow"}}` +
 		`]}`
 
 	t.Run("surfaces per-check verdicts", func(t *testing.T) {
@@ -203,7 +204,7 @@ func TestPermissionsDataSourceRead(t *testing.T) {
 		)
 		d := NewAccountPermissionsDataSource().(*AccountPermissionsDataSource)
 		d.client = client
-		model := accountPermissionsModel(checksList(t, []string{"s3:ListBucket", "s3:GetObject", "s3:PutObject"}))
+		model := accountPermissionsModel(checksList(t, []string{"s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:GetObjectAcl"}))
 		resp := readAccountPermissions(t, d, dataSourceSchemaOf(t, d), model)
 		requireNoDiagnostics(t, resp.Diagnostics)
 		rec.assertRequest(t, "POST /rustfs/admin/v4/account/permissions")
@@ -219,17 +220,64 @@ func TestPermissionsDataSourceRead(t *testing.T) {
 		if diags := got.Results.ElementsAs(context.Background(), &results, false); diags.HasError() {
 			t.Fatalf("results: %v", diags)
 		}
-		if len(results) != 3 {
+		if len(results) != 4 {
 			t.Fatalf("results = %+v", results)
 		}
-		if results[0].Check.ValueString() != "s3:ListBucket" || results[0].Decision.ValueString() != "allowed" || !results[0].Potential.IsNull() {
+		if results[0].Check.ValueString() != "s3:ListBucket" || results[0].Decision.ValueString() != "allowed" ||
+			!results[0].Potential.IsNull() || !results[0].PotentialJSON.IsNull() {
 			t.Errorf("result[0] = %+v", results[0])
 		}
-		if results[1].Check.ValueString() != "s3:GetObject" || results[1].Decision.ValueString() != "denied" || !results[1].Potential.IsNull() {
+		if results[1].Check.ValueString() != "s3:GetObject" || results[1].Decision.ValueString() != "denied" ||
+			!results[1].Potential.IsNull() || !results[1].PotentialJSON.IsNull() {
 			t.Errorf("result[1] = %+v", results[1])
 		}
-		if results[2].Decision.ValueString() != "unknown" || results[2].Potential.IsNull() || !results[2].Potential.ValueBool() {
+		if results[2].Decision.ValueString() != "unknown" || results[2].Potential.IsNull() ||
+			!results[2].Potential.ValueBool() || results[2].PotentialJSON.ValueString() != "true" {
 			t.Errorf("result[2] = %+v", results[2])
+		}
+		// Non-boolean potential must be surfaced in potential_json instead of
+		// silently dropped.
+		if !results[3].Potential.IsNull() ||
+			results[3].PotentialJSON.ValueString() != `{"would":"allow"}` {
+			t.Errorf("result[3] = %+v", results[3])
+		}
+	})
+
+	t.Run("missing results key is an error", func(t *testing.T) {
+		client, _ := routedClient(t,
+			requestRoute{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.1.0"}`},
+			requestRoute{method: http.MethodPost, pathContains: "/rustfs/admin/v4/account/permissions", status: http.StatusOK, body: `{}`},
+		)
+		d := NewAccountPermissionsDataSource().(*AccountPermissionsDataSource)
+		d.client = client
+		resp := readAccountPermissions(t, d, dataSourceSchemaOf(t, d), accountPermissionsModel(checksList(t, []string{"s3:ListBucket"})))
+		assertErrorDiagnostic(t, resp.Diagnostics, "Error checking account permissions", "missing the results array")
+	})
+
+	t.Run("read enforces 128 check limit", func(t *testing.T) {
+		client, rec := routedClient(t)
+		d := NewAccountPermissionsDataSource().(*AccountPermissionsDataSource)
+		d.client = client
+		checks := make([]string, 129)
+		for i := range checks {
+			checks[i] = "a"
+		}
+		resp := readAccountPermissions(t, d, dataSourceSchemaOf(t, d), accountPermissionsModel(checksList(t, checks)))
+		assertErrorDiagnostic(t, resp.Diagnostics, "Too many account permission checks", "at most 128")
+		if len(rec.snapshot()) != 0 {
+			t.Errorf("read called the server despite exceeding the check limit: %v", rec.snapshot())
+		}
+	})
+
+	t.Run("read enforces 64 KiB body limit", func(t *testing.T) {
+		client, rec := routedClient(t)
+		d := NewAccountPermissionsDataSource().(*AccountPermissionsDataSource)
+		d.client = client
+		checks := []string{strings.Repeat("a", accountPermissionsMaxBodyBytes+1)}
+		resp := readAccountPermissions(t, d, dataSourceSchemaOf(t, d), accountPermissionsModel(checksList(t, checks)))
+		assertErrorDiagnostic(t, resp.Diagnostics, "Account permission request body is too large", "64 KiB")
+		if len(rec.snapshot()) != 0 {
+			t.Errorf("read called the server despite exceeding the body limit: %v", rec.snapshot())
 		}
 	})
 
@@ -302,10 +350,9 @@ func TestPermissionsDataSourceRead(t *testing.T) {
 }
 
 func TestAccAccountPermissionsDataSource(t *testing.T) {
+	testAccSkipUnlessServerVersion(t, rustfs.Version{Major: 1, Minor: 1, Patch: 0})
 	resource.Test(t, resource.TestCase{
-		PreCheck: func() {
-			testAccSkipUnlessServerVersion(t, rustfs.Version{Major: 1, Minor: 1, Patch: 0})
-		},
+		PreCheck:                 func() { testAccPreCheck(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{

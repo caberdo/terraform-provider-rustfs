@@ -138,6 +138,33 @@ func TestTierMutationDataSourceRead(t *testing.T) {
 		resp := readTierMutation(t, d, dataSourceSchemaOf(t, d), tierMutationModel("COLD", types.StringValue("m-1")))
 		requireNoDiagnostics(t, resp.Diagnostics)
 		rec.assertRequest(t, "/rustfs/admin/v3/tier/COLD/mutations/m-1")
+		var got TierMutationDataSourceModel
+		if diags := resp.State.Get(context.Background(), &got); diags.HasError() {
+			t.Fatalf("state: %v", diags)
+		}
+		if got.ProgressSeq.IsNull() || got.ProgressSeq.ValueInt64() != 0 ||
+			got.IdleMillis.IsNull() || got.IdleMillis.ValueInt64() != 0 {
+			t.Errorf("explicit zero progress/idle must stay present as zero: %+v", got)
+		}
+	})
+
+	t.Run("mutation id only leaves progress and idle null", func(t *testing.T) {
+		client, _ := routedClient(t,
+			requestRoute{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.1.0"}`},
+			requestRoute{method: http.MethodGet, pathContains: "/mutation", status: http.StatusOK, body: `{"mutationId":"m-only"}`},
+		)
+		d := NewTierMutationDataSource().(*TierMutationDataSource)
+		d.client = client
+		resp := readTierMutation(t, d, dataSourceSchemaOf(t, d), tierMutationModel("COLD", types.StringNull()))
+		requireNoDiagnostics(t, resp.Diagnostics)
+		var got TierMutationDataSourceModel
+		if diags := resp.State.Get(context.Background(), &got); diags.HasError() {
+			t.Fatalf("state: %v", diags)
+		}
+		if got.ID.ValueString() != "COLD/m-only" || got.MutationID.ValueString() != "m-only" ||
+			!got.ProgressSeq.IsNull() || !got.IdleMillis.IsNull() || !got.Kind.IsNull() || !got.State.IsNull() {
+			t.Errorf("absent fields must be null, never fabricated zeros: %+v", got)
+		}
 	})
 
 	t.Run("empty document for latest exposes nulls", func(t *testing.T) {
@@ -183,6 +210,17 @@ func TestTierMutationDataSourceRead(t *testing.T) {
 		resp := readTierMutation(t, d, dataSourceSchemaOf(t, d), tierMutationModel("COLD", types.StringValue("missing")))
 		assertErrorDiagnostic(t, resp.Diagnostics, "Tier mutation not found", "TierMutationNotFound")
 		assertDiagnosticDetail(t, resp.Diagnostics, "admin:ListTierAction")
+	})
+
+	t.Run("bare 404 by id is missing not unsupported", func(t *testing.T) {
+		client, _ := routedClient(t,
+			requestRoute{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.1.0"}`},
+			requestRoute{method: http.MethodGet, pathContains: "/mutations/missing", status: http.StatusNotFound, body: `not found`},
+		)
+		d := NewTierMutationDataSource().(*TierMutationDataSource)
+		d.client = client
+		resp := readTierMutation(t, d, dataSourceSchemaOf(t, d), tierMutationModel("COLD", types.StringValue("missing")))
+		assertErrorDiagnostic(t, resp.Diagnostics, "Tier mutation not found", "tier \"COLD\" and mutation id \"missing\"")
 	})
 
 	t.Run("unsupported route", func(t *testing.T) {

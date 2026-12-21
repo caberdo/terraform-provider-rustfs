@@ -84,22 +84,22 @@ func (d *TierMutationDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 			"kind": schema.StringAttribute{
 				Computed: true,
 				Description: "Kind of tier mutation the server reports, for example `add`, `edit`, `remove` or " +
-					"`clear`. Null when the server returned no mutation document.",
+					"`clear`. Null when the server did not report it.",
 			},
 			"state": schema.StringAttribute{
 				Computed: true,
 				Description: "State of the tier mutation as the server reports it, for example `scanning`, " +
-					"`cancelling`, `committed` or `aborted`. Null when the server returned no mutation document.",
+					"`cancelling`, `committed` or `aborted`. Null when the server did not report it.",
 			},
 			"progress_seq": schema.Int64Attribute{
 				Computed: true,
-				Description: "Progress sequence the server reports for the mutation. Null when the server " +
-					"returned no mutation document.",
+				Description: "Progress sequence the server reports for the mutation. Null when the server did not " +
+					"report it; an explicit server zero stays zero.",
 			},
 			"idle_millis": schema.Int64Attribute{
 				Computed: true,
 				Description: "Idle time in milliseconds the server reports for the mutation. Null when the " +
-					"server returned no mutation document.",
+					"server did not report it; an explicit server zero stays zero.",
 			},
 			"raw_json": schema.StringAttribute{
 				Computed: true,
@@ -178,8 +178,8 @@ func (d *TierMutationDataSource) Read(ctx context.Context, req datasource.ReadRe
 	config.MutationID = types.StringValue(mutation.MutationID)
 	config.Kind = optionalNonEmptyString(mutation.Kind)
 	config.State = optionalNonEmptyString(mutation.State)
-	config.ProgressSeq = types.Int64Value(mutation.ProgressSeq)
-	config.IdleMillis = types.Int64Value(mutation.IdleMillis)
+	config.ProgressSeq = int64PointerValue(mutation.ProgressSeq)
+	config.IdleMillis = int64PointerValue(mutation.IdleMillis)
 	config.RawJSON = types.StringValue(mutation.RawJSON)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &config)...)
 }
@@ -225,7 +225,7 @@ func isTierMutationNotFound(err error) bool {
 		return true
 	}
 	var apiErr *rustfs.APIError
-	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound && apiErr.Code != ""
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound
 }
 
 func optionalNonEmptyString(value string) types.String {

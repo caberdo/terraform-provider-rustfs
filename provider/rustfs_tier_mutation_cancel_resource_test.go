@@ -181,6 +181,35 @@ func TestTierMutationCancelResourceCreate(t *testing.T) {
 		h.assertNoPartialState(resp, plan)
 	})
 
+	t.Run("bare 404 is missing not unsupported", func(t *testing.T) {
+		client, _ := routedClient(t,
+			requestRoute{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.1.0"}`},
+			requestRoute{method: http.MethodDelete, pathContains: "/mutations/gone", status: http.StatusNotFound, body: `not found`},
+		)
+		h := newCRUDHarness(t, NewTierMutationCancelResource(), client)
+		plan := tierMutationCancelPlan("COLD", "gone")
+		resp := h.create(plan)
+		assertErrorDiagnostic(t, resp.Diagnostics, "Tier mutation not found", "RustFS reported no matching mutation")
+		h.assertNoPartialState(resp, plan)
+	})
+
+	t.Run("mutation id only response leaves progress null", func(t *testing.T) {
+		client, _ := routedClient(t,
+			requestRoute{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.1.0"}`},
+			requestRoute{method: http.MethodDelete, pathContains: "/mutations/m-1", status: http.StatusOK, body: `{"mutationId":"m-1"}`},
+		)
+		h := newCRUDHarness(t, NewTierMutationCancelResource(), client)
+		resp := h.create(tierMutationCancelPlan("COLD", "m-1"))
+		requireNoDiagnostics(t, resp.Diagnostics)
+		var got TierMutationCancelResourceModel
+		if diags := resp.State.Get(context.Background(), &got); diags.HasError() {
+			t.Fatalf("state: %v", diags)
+		}
+		if !got.ProgressSeq.IsNull() || !got.IdleMillis.IsNull() {
+			t.Errorf("absent progress/idle must stay null: %+v", got)
+		}
+	})
+
 	t.Run("empty response records null result fields", func(t *testing.T) {
 		client, _ := routedClient(t,
 			requestRoute{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.1.0"}`},

@@ -19,7 +19,8 @@ func TestGetAccountPermissions(t *testing.T) {
 		`{"id":"s3:ListBucket","decision":"allowed"},` +
 		`{"id":"put","decision":"unknown","potential":true},` +
 		`{"id":"delete","decision":"denied","potential":false},` +
-		`{"check":"legacy-check","decision":"unknown","potential":"object-not-bool","future":1}` +
+		`{"check":"legacy-check","decision":"unknown","potential":"object-not-bool","future":1},` +
+		`{"name":"object-check","decision":"unknown","potential":{"would":"allow"}}` +
 		`],"future_top":true}`
 	var gotBody string
 	var gotHeader http.Header
@@ -34,11 +35,11 @@ func TestGetAccountPermissions(t *testing.T) {
 		_, _ = io.WriteString(w, payload)
 	})
 
-	perms, err := server.client.GetAccountPermissions(context.Background(), []string{"s3:ListBucket", "put", "delete", "legacy"})
+	perms, err := server.client.GetAccountPermissions(context.Background(), []string{"s3:ListBucket", "put", "delete", "legacy", "object"})
 	if err != nil {
 		t.Fatalf("GetAccountPermissions: %v", err)
 	}
-	if gotBody != `{"checks":["s3:ListBucket","put","delete","legacy"]}` {
+	if gotBody != `{"checks":["s3:ListBucket","put","delete","legacy","object"]}` {
 		t.Errorf("request body = %s", gotBody)
 	}
 	if gotHeader.Get("Content-Type") != "application/json" {
@@ -47,22 +48,29 @@ func TestGetAccountPermissions(t *testing.T) {
 	if perms.RawJSON != payload {
 		t.Errorf("RawJSON does not carry the verbatim body")
 	}
-	if len(perms.Results) != 4 {
-		t.Fatalf("results = %d, want 4", len(perms.Results))
+	if len(perms.Results) != 5 {
+		t.Fatalf("results = %d, want 5", len(perms.Results))
 	}
-	if perms.Results[0].Check != "s3:ListBucket" || perms.Results[0].Decision != "allowed" || perms.Results[0].Potential != nil {
+	if perms.Results[0].Check != "s3:ListBucket" || perms.Results[0].Decision != "allowed" ||
+		perms.Results[0].Potential != nil || perms.Results[0].PotentialJSON != "" {
 		t.Errorf("result[0] = %+v", perms.Results[0])
 	}
-	if perms.Results[1].Check != "put" || perms.Results[1].Decision != "unknown" || perms.Results[1].Potential == nil || !*perms.Results[1].Potential {
+	if perms.Results[1].Check != "put" || perms.Results[1].Decision != "unknown" ||
+		perms.Results[1].Potential == nil || !*perms.Results[1].Potential || perms.Results[1].PotentialJSON != "true" {
 		t.Errorf("result[1] = %+v", perms.Results[1])
 	}
-	if perms.Results[2].Potential == nil || *perms.Results[2].Potential {
+	if perms.Results[2].Potential == nil || *perms.Results[2].Potential || perms.Results[2].PotentialJSON != "false" {
 		t.Errorf("result[2] = %+v", perms.Results[2])
 	}
-	// A potential of another JSON shape is ignored instead of failing decode;
-	// raw_json preserves it.
-	if perms.Results[3].Check != "legacy-check" || perms.Results[3].Decision != "unknown" || perms.Results[3].Potential != nil {
+	// Upstream 1.1.0 reports potential as an optional boolean. Non-boolean
+	// shapes stay in PotentialJSON instead of being silently dropped.
+	if perms.Results[3].Check != "legacy-check" || perms.Results[3].Decision != "unknown" ||
+		perms.Results[3].Potential != nil || perms.Results[3].PotentialJSON != `"object-not-bool"` {
 		t.Errorf("result[3] = %+v", perms.Results[3])
+	}
+	if perms.Results[4].Check != "object-check" || perms.Results[4].Potential != nil ||
+		perms.Results[4].PotentialJSON != `{"would":"allow"}` {
+		t.Errorf("result[4] = %+v", perms.Results[4])
 	}
 }
 
@@ -71,9 +79,9 @@ func TestGetAccountPermissionsEmptyResults(t *testing.T) {
 	server := newFeatureRouteServer(t, "1.1.0", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, payload)
 	})
-	perms, err := server.client.CheckAccountPermissions(context.Background(), nil)
+	perms, err := server.client.GetAccountPermissions(context.Background(), nil)
 	if err != nil {
-		t.Fatalf("CheckAccountPermissions: %v", err)
+		t.Fatalf("GetAccountPermissions: %v", err)
 	}
 	if len(perms.Results) != 0 || perms.RawJSON != payload {
 		t.Errorf("perms = %+v", perms)
@@ -81,6 +89,19 @@ func TestGetAccountPermissionsEmptyResults(t *testing.T) {
 	call := server.callsTo(http.MethodPost, "/rustfs/admin/v4/account/permissions")
 	if len(call) != 1 || call[0].Body != `{"checks":[]}` {
 		t.Errorf("request = %+v, want empty checks array body", call)
+	}
+}
+
+func TestGetAccountPermissionsMissingResults(t *testing.T) {
+	for _, payload := range []string{`{}`, `{"checks":[]}`, `{"results":null}`, `{"results":{}}`} {
+		t.Run(payload, func(t *testing.T) {
+			server := newFeatureRouteServer(t, "1.1.0", func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, payload)
+			})
+			if _, err := server.client.GetAccountPermissions(context.Background(), []string{"s3:ListBucket"}); err == nil {
+				t.Fatalf("payload %s: expected a decode error for missing/invalid results", payload)
+			}
+		})
 	}
 }
 

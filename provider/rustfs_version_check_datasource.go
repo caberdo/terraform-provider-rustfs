@@ -59,7 +59,7 @@ func (d *VersionCheckDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 			},
 			"current_version": schema.StringAttribute{
 				Computed:    true,
-				Description: "Version the RustFS server reports it is running, as reported by the server.",
+				Description: "Version the RustFS server reports it is running, as reported by the server. Null when the server omits it.",
 			},
 			"latest_version": schema.StringAttribute{
 				Computed:    true,
@@ -67,7 +67,7 @@ func (d *VersionCheckDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 			},
 			"update_available": schema.BoolAttribute{
 				Computed:    true,
-				Description: "Whether the server considers a newer RustFS release available.",
+				Description: "Whether the server considers a newer RustFS release available. Null when the server omits it.",
 			},
 			"raw_json": schema.StringAttribute{
 				Computed: true,
@@ -114,12 +114,19 @@ func (d *VersionCheckDataSource) Read(ctx context.Context, _ datasource.ReadRequ
 
 	state := VersionCheckDataSourceModel{
 		ID:              types.StringValue("version-check"),
-		CurrentVersion:  types.StringValue(check.CurrentVersion),
+		CurrentVersion:  types.StringPointerValue(check.CurrentVersion),
 		LatestVersion:   types.StringPointerValue(check.LatestVersion),
-		UpdateAvailable: types.BoolValue(check.UpdateAvailable),
+		UpdateAvailable: boolPointerValue(check.UpdateAvailable),
 		RawJSON:         types.StringValue(check.RawJSON),
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+func boolPointerValue(value *bool) types.Bool {
+	if value == nil {
+		return types.BoolNull()
+	}
+	return types.BoolValue(*value)
 }
 
 func init() {

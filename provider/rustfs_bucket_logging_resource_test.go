@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -307,8 +306,8 @@ func TestBucketLoggingResourceLifecyclePaths(t *testing.T) {
 		resp := h.delete(loggingPlan())
 
 		requireNoDiagnostics(t, resp.Diagnostics)
-		if gotMethod != http.MethodDelete || gotPath != "/tf-test" || !strings.Contains(gotQuery, "logging") {
-			t.Errorf("request = %s %s?%s, want DELETE /tf-test with logging query", gotMethod, gotPath, gotQuery)
+		if gotMethod != http.MethodDelete || gotPath != "/tf-test" || gotQuery != "logging=" {
+			t.Errorf("request = %s %s?%s, want DELETE /tf-test?logging=", gotMethod, gotPath, gotQuery)
 		}
 	})
 

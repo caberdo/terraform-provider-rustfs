@@ -335,7 +335,7 @@ func (r *bucketLoggingResource) Delete(ctx context.Context, req resource.DeleteR
 	}
 
 	bucket := data.Bucket.ValueString()
-	if serverSupportsFeature(ctx, &r.client.RustClient, rustfs.FeatureBucketLoggingDelete) {
+	if r.client.RustClient.FeatureAvailable(ctx, rustfs.FeatureBucketLoggingDelete) {
 		// RustFS 1.1.0 added a configuration-only DELETE that disables logging
 		// without touching the bucket or its objects.
 		err := r.client.RustClient.DeleteBucketLoggingConfig(ctx, bucket)

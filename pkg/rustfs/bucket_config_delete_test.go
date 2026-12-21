@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/caberdo/terraform-provider-rustfs/pkg/rustfs"
@@ -15,8 +16,10 @@ import (
 
 func TestDeleteBucketNotificationConfig(t *testing.T) {
 	var request string
+	var authorization string
 	server := newFeatureRouteServer(t, "1.1.0", func(w http.ResponseWriter, r *http.Request) {
 		request = r.Method + " " + r.URL.EscapedPath() + "?" + r.URL.RawQuery
+		authorization = r.Header.Get("Authorization")
 		w.WriteHeader(http.StatusNoContent)
 	})
 	if err := server.client.DeleteBucketNotificationConfig(context.Background(), "my bucket"); err != nil {
@@ -28,12 +31,45 @@ func TestDeleteBucketNotificationConfig(t *testing.T) {
 	if got := server.callsTo(http.MethodDelete, "/my bucket"); len(got) != 1 {
 		t.Errorf("want one delete to /my bucket, saw %+v", got)
 	}
+	// Bucket-configuration deletes are S3 data plane operations: SigV4 scope
+	// must be s3/us-east-1 rather than the admin client's us-east-01 scope.
+	if !strings.Contains(authorization, "/us-east-1/s3/aws4_request") {
+		t.Errorf("Authorization scope = %q, want us-east-1/s3/aws4_request", authorization)
+	}
+	if strings.Contains(authorization, "us-east-01") {
+		t.Errorf("Authorization must not use the admin signing region: %q", authorization)
+	}
+}
+
+func TestDeleteBucketNotificationConfigExpectedBucketOwner(t *testing.T) {
+	var gotOwner string
+	server := newFeatureRouteServer(t, "1.1.0", func(w http.ResponseWriter, r *http.Request) {
+		gotOwner = r.Header.Get("X-Amz-Expected-Bucket-Owner")
+		w.WriteHeader(http.StatusNoContent)
+	})
+	if err := server.client.DeleteBucketNotificationConfig(context.Background(), "photos", "123456789012"); err != nil {
+		t.Fatalf("DeleteBucketNotificationConfig: %v", err)
+	}
+	if gotOwner != "123456789012" {
+		t.Errorf("x-amz-expected-bucket-owner = %q, want 123456789012", gotOwner)
+	}
+	call := server.callsTo(http.MethodDelete, "/photos")
+	if len(call) != 1 {
+		t.Fatalf("calls = %+v", call)
+	}
+	authorization := call[0].Header.Get("Authorization")
+	lower := strings.ToLower(authorization)
+	if !strings.Contains(lower, "x-amz-expected-bucket-owner") {
+		t.Errorf("expected owner header was not part of SignedHeaders: %s", authorization)
+	}
 }
 
 func TestDeleteBucketLoggingConfig(t *testing.T) {
 	var request string
+	var authorization string
 	server := newFeatureRouteServer(t, "1.1.0", func(w http.ResponseWriter, r *http.Request) {
 		request = r.Method + " " + r.URL.EscapedPath() + "?" + r.URL.RawQuery
+		authorization = r.Header.Get("Authorization")
 		w.WriteHeader(http.StatusOK)
 	})
 	if err := server.client.DeleteBucketLoggingConfig(context.Background(), "photos"); err != nil {
@@ -42,17 +78,8 @@ func TestDeleteBucketLoggingConfig(t *testing.T) {
 	if want := "DELETE /photos?logging="; request != want {
 		t.Errorf("request = %q, want %q", request, want)
 	}
-}
-
-func TestDeleteBucketConfigAliases(t *testing.T) {
-	server := newFeatureRouteServer(t, "1.1.0", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	})
-	if err := server.client.DeleteBucketNotificationConfiguration(context.Background(), "photos"); err != nil {
-		t.Fatalf("DeleteBucketNotificationConfiguration: %v", err)
-	}
-	if err := server.client.DeleteBucketLogging(context.Background(), "photos"); err != nil {
-		t.Fatalf("DeleteBucketLogging: %v", err)
+	if !strings.Contains(authorization, "/us-east-1/s3/aws4_request") {
+		t.Errorf("Authorization scope = %q, want us-east-1/s3/aws4_request", authorization)
 	}
 }
 
@@ -95,6 +122,29 @@ func TestDeleteBucketConfigErrors(t *testing.T) {
 			t.Fatalf("err = %v, want version gate", err)
 		}
 	})
+}
+
+func TestFeatureAvailableSharedHelper(t *testing.T) {
+	server := newFeatureRouteServer(t, "1.1.0", func(w http.ResponseWriter, r *http.Request) {
+		t.Error("FeatureAvailable must not issue a feature request")
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	if !server.client.FeatureAvailable(context.Background(), rustfs.FeatureBucketNotificationDelete) {
+		t.Error("FeatureAvailable(1.1.0) = false, want true")
+	}
+	old := newFeatureRouteServer(t, "1.0.5", func(w http.ResponseWriter, r *http.Request) {
+		t.Error("FeatureAvailable must not issue a feature request")
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	if old.client.FeatureAvailable(context.Background(), rustfs.FeatureBucketNotificationDelete) {
+		t.Error("FeatureAvailable(1.0.5) = true, want false")
+	}
+	unknown := newFeatureRouteServer(t, "nightly", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	if unknown.client.FeatureAvailable(context.Background(), rustfs.FeatureBucketNotificationDelete) {
+		t.Error("FeatureAvailable(unparseable version) = true, want false")
+	}
 }
 
 func TestBucketConfigDeleteFeatureSpecs(t *testing.T) {

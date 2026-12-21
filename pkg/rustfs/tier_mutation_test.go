@@ -29,12 +29,56 @@ func TestGetTierMutation(t *testing.T) {
 		t.Fatalf("calls = %d, want 1", len(calls))
 	}
 	if !mutation.Present || mutation.MutationID != "4a1c2b3c-4d5e-6f70-8a9b-0c1d2e3f4a5b" || mutation.Tier != "COLD" ||
-		mutation.Kind != "edit" || mutation.State != "scanning" || mutation.ProgressSeq != 7 || mutation.IdleMillis != 12 {
+		mutation.Kind != "edit" || mutation.State != "scanning" ||
+		mutation.ProgressSeq == nil || *mutation.ProgressSeq != 7 ||
+		mutation.IdleMillis == nil || *mutation.IdleMillis != 12 {
 		t.Errorf("mutation = %+v", mutation)
 	}
 	if mutation.RawJSON != payload {
 		t.Errorf("RawJSON = %q", mutation.RawJSON)
 	}
+}
+
+func TestTierMutationNullableProgressFields(t *testing.T) {
+	t.Run("mutation id only leaves progress and idle absent", func(t *testing.T) {
+		server := newFeatureRouteServer(t, "1.1.0", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, `{"mutationId":"m-1"}`)
+		})
+		mutation, err := server.client.GetTierMutation(context.Background(), "COLD")
+		if err != nil {
+			t.Fatalf("GetTierMutation: %v", err)
+		}
+		if mutation.MutationID != "m-1" || mutation.ProgressSeq != nil || mutation.IdleMillis != nil {
+			t.Errorf("mutation = %+v, want absent progress/idle pointers", mutation)
+		}
+	})
+
+	t.Run("explicit zero values stay present", func(t *testing.T) {
+		server := newFeatureRouteServer(t, "1.1.0", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, `{"mutationId":"m-1","progressSeq":0,"idleMillis":0}`)
+		})
+		mutation, err := server.client.GetTierMutation(context.Background(), "COLD")
+		if err != nil {
+			t.Fatalf("GetTierMutation: %v", err)
+		}
+		if mutation.ProgressSeq == nil || *mutation.ProgressSeq != 0 ||
+			mutation.IdleMillis == nil || *mutation.IdleMillis != 0 {
+			t.Errorf("mutation = %+v, want explicit zero pointers", mutation)
+		}
+	})
+
+	t.Run("null values stay absent", func(t *testing.T) {
+		server := newFeatureRouteServer(t, "1.1.0", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, `{"mutationId":"m-1","progressSeq":null,"idleMillis":null}`)
+		})
+		mutation, err := server.client.GetTierMutation(context.Background(), "COLD")
+		if err != nil {
+			t.Fatalf("GetTierMutation: %v", err)
+		}
+		if mutation.ProgressSeq != nil || mutation.IdleMillis != nil {
+			t.Errorf("mutation = %+v, want null progress/idle pointers", mutation)
+		}
+	})
 }
 
 func TestGetTierMutationByIDAcceptsSnakeCaseAndEscapes(t *testing.T) {
@@ -51,7 +95,8 @@ func TestGetTierMutationByIDAcceptsSnakeCaseAndEscapes(t *testing.T) {
 		t.Fatalf("un-escaped request not found: %+v", server.calls())
 	}
 	if mutation.MutationID != "m-1" || mutation.Kind != "remove" || mutation.State != "committed" ||
-		mutation.ProgressSeq != 3 || mutation.IdleMillis != 45 {
+		mutation.ProgressSeq == nil || *mutation.ProgressSeq != 3 ||
+		mutation.IdleMillis == nil || *mutation.IdleMillis != 45 {
 		t.Errorf("mutation = %+v", mutation)
 	}
 }
@@ -69,7 +114,8 @@ func TestCancelTierMutation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CancelTierMutation: %v", err)
 	}
-	if !mutation.Present || mutation.State != "cancelling" || mutation.RawJSON != payload {
+	if !mutation.Present || mutation.State != "cancelling" || mutation.RawJSON != payload ||
+		mutation.ProgressSeq == nil || *mutation.ProgressSeq != 2 {
 		t.Errorf("mutation = %+v", mutation)
 	}
 	if len(server.callsTo(http.MethodDelete, "/rustfs/admin/v3/tier/COLD/mutations/m-1")) != 1 {
@@ -85,9 +131,41 @@ func TestTierMutationEmptyBody(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetTierMutation: %v", err)
 	}
-	if mutation.Present || mutation.RawJSON != "" || mutation.MutationID != "" {
+	if mutation.Present || mutation.RawJSON != "" || mutation.MutationID != "" || mutation.ProgressSeq != nil {
 		t.Errorf("mutation = %+v, want absent zero document", mutation)
 	}
+}
+
+func TestTierMutationBareNotFoundIsMissingNotUnsupported(t *testing.T) {
+	t.Run("GET by id bare 404", func(t *testing.T) {
+		server := newFeatureRouteServer(t, "1.1.0", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `not found`)
+		})
+		_, err := server.client.GetTierMutationByID(context.Background(), "COLD", "missing")
+		var apiErr *rustfs.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound {
+			t.Fatalf("err = %v, want structured 404 *APIError", err)
+		}
+		if rustfs.IsUnsupportedFeature(err) {
+			t.Error("a bare 404 after the version gate must not be reported as unsupported")
+		}
+	})
+
+	t.Run("DELETE cancel bare 404", func(t *testing.T) {
+		server := newFeatureRouteServer(t, "1.1.0", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `not found`)
+		})
+		_, err := server.client.CancelTierMutation(context.Background(), "COLD", "missing")
+		var apiErr *rustfs.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound {
+			t.Fatalf("err = %v, want structured 404 *APIError", err)
+		}
+		if rustfs.IsUnsupportedFeature(err) {
+			t.Error("a bare 404 after the version gate must not be reported as unsupported")
+		}
+	})
 }
 
 func TestTierMutationErrors(t *testing.T) {
