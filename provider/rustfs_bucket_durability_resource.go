@@ -55,9 +55,9 @@ func (r *BucketDurabilityResource) Schema(_ context.Context, _ resource.SchemaRe
 			},
 			"mode": schema.StringAttribute{
 				Required:    true,
-				Description: "Durability override for the bucket: strict, relaxed or none. When unset the bucket inherits the process-wide durability mode.",
+				Description: "Durability override for the bucket: strict, relaxed, none or file-sync (RustFS 1.1.0 or later). When unset the bucket inherits the process-wide durability mode.",
 				Validators: []validator.String{
-					stringvalidator.OneOf("strict", "relaxed", "none"),
+					stringvalidator.OneOf("strict", "relaxed", "none", "file-sync"),
 				},
 			},
 		},
@@ -85,6 +85,13 @@ func (r *BucketDurabilityResource) Create(ctx context.Context, req resource.Crea
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if err := r.checkModeSupported(ctx, plan.Mode.ValueString()); err != nil {
+		resp.Diagnostics.AddError(
+			"Unsupported bucket durability mode",
+			"file-sync requires RustFS 1.1.0 or later: "+err.Error(),
+		)
+		return
+	}
 	d := rustfs.BucketDurability{Bucket: plan.Bucket.ValueString(), Mode: plan.Mode.ValueString()}
 	read, err := r.client.RustClient.SetBucketDurability(ctx, plan.Bucket.ValueString(), d)
 	if err != nil {
@@ -96,6 +103,16 @@ func (r *BucketDurabilityResource) Create(ctx context.Context, req resource.Crea
 	}
 	plan.Mode = types.StringValue(read.Mode)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// checkModeSupported rejects file-sync on servers older than RustFS 1.1.0
+// before the shared PUT route is called. The pre-existing modes stay ungated:
+// their route has been served since before the compatibility floor.
+func (r *BucketDurabilityResource) checkModeSupported(ctx context.Context, mode string) error {
+	if mode != "file-sync" {
+		return nil
+	}
+	return r.client.RustClient.CheckFeature(ctx, rustfs.FeatureBucketDurabilityFileSync)
 }
 
 func (r *BucketDurabilityResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -130,6 +147,13 @@ func (r *BucketDurabilityResource) Update(ctx context.Context, req resource.Upda
 	var plan BucketDurabilityResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	if err := r.checkModeSupported(ctx, plan.Mode.ValueString()); err != nil {
+		resp.Diagnostics.AddError(
+			"Unsupported bucket durability mode",
+			"file-sync requires RustFS 1.1.0 or later: "+err.Error(),
+		)
 		return
 	}
 	d := rustfs.BucketDurability{Bucket: plan.Bucket.ValueString(), Mode: plan.Mode.ValueString()}

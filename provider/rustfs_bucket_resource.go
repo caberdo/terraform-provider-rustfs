@@ -162,11 +162,12 @@ func (r *bucketResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					"location_constraint": schema.StringAttribute{
 						Optional: true,
 						Description: "Region in which the bucket is created (for example eu-west-1). RustFS 1.0.5 " +
-							"and later reject a constraint that does not match the server's configured region: use the " +
-							"region the server reports (the rustfs_server_info data source exposes it), EU when that " +
-							"region is eu-west-1, or omit create_bucket_configuration on the default region. The " +
-							"provider reads the server region once per constrained create and fails before CreateBucket " +
-							"is sent when the value cannot match.",
+							"and later reject a constraint that does not match the server's configured region; " +
+							"RustFS 1.1.0 accepts any region in a comma-separated RUSTFS_REGION list. Use the " +
+							"region the server reports (the rustfs_server_info data source exposes it), EU when " +
+							"an eu-west-1 entry is configured, or omit create_bucket_configuration on the default " +
+							"region. The provider reads the server region once per constrained create and fails " +
+							"before CreateBucket is sent when the value cannot match.",
 						Validators: []validator.String{
 							stringvalidator.OneOf(enumStrings(s3types.BucketLocationConstraint("").Values())...),
 						},
@@ -284,15 +285,36 @@ func (r *bucketResource) Create(ctx context.Context, req resource.CreateRequest,
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-// bucketLocationConstraintAccepted reports whether a configured
-// location_constraint is one RustFS accepts for the region the server reports.
-// RustFS 1.0.5 accepts the configured region itself and, for eu-west-1, the EU
-// alias; every other value is refused with InvalidLocationConstraint.
-func bucketLocationConstraintAccepted(constraint, region string) bool {
-	if constraint == region {
-		return true
+// parseServerRegions splits the region value RustFS reports into the usable
+// entries. RustFS 1.1.0 accepts a comma-separated RUSTFS_REGION list; older
+// servers report a single value, which yields a one-element slice. Whitespace
+// around entries is trimmed and empty entries are dropped.
+func parseServerRegions(region string) []string {
+	parts := strings.Split(region, ",")
+	var regions []string
+	for _, part := range parts {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			regions = append(regions, trimmed)
+		}
 	}
-	return region == "eu-west-1" && constraint == "EU"
+	return regions
+}
+
+// bucketLocationConstraintAccepted reports whether a configured
+// location_constraint is one RustFS accepts for the region list the server
+// reports. RustFS accepts any configured region and, whenever eu-west-1 is one
+// of the entries, the EU alias; every other value is refused with
+// InvalidLocationConstraint.
+func bucketLocationConstraintAccepted(constraint, region string) bool {
+	for _, configured := range parseServerRegions(region) {
+		if constraint == configured {
+			return true
+		}
+		if configured == "eu-west-1" && constraint == "EU" {
+			return true
+		}
+	}
+	return false
 }
 
 // serverRegion returns the region the RustFS deployment reports, or "" when it
@@ -344,17 +366,24 @@ func (r *bucketResource) checkLocationConstraint(ctx context.Context, plan *buck
 	if region == "" || bucketLocationConstraintAccepted(constraint, region) {
 		return nil
 	}
-
-	var diags diag.Diagnostics
-	accepted := fmt.Sprintf("%q", region)
-	if region == "eu-west-1" {
-		accepted += " or EU"
+	regions := parseServerRegions(region)
+	if len(regions) == 0 {
+		return nil
 	}
+
+	accepted := make([]string, 0, len(regions)+1)
+	for _, configured := range regions {
+		accepted = append(accepted, fmt.Sprintf("%q", configured))
+		if configured == "eu-west-1" {
+			accepted = append(accepted, "EU")
+		}
+	}
+	var diags diag.Diagnostics
 	diags.AddError(
 		fmt.Sprintf("Invalid location_constraint for bucket %s", plan.Name.ValueString()),
 		fmt.Sprintf("RustFS serves region %q, so create_bucket_configuration.location_constraint = %q is "+
 			"rejected. Use %s, or omit create_bucket_configuration on the default region.",
-			region, constraint, accepted),
+			region, constraint, strings.Join(accepted, ", ")),
 	)
 	return diags
 }

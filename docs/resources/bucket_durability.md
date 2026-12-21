@@ -29,4 +29,4 @@ resource "rustfs_bucket_durability" "example" {
 ### Required
 
 - `bucket` (String) Name of the bucket.
-- `mode` (String) Durability override for the bucket: strict, relaxed or none. When unset the bucket inherits the process-wide durability mode.
+- `mode` (String) Durability override for the bucket: strict, relaxed, none or file-sync (RustFS 1.1.0 or later). When unset the bucket inherits the process-wide durability mode.

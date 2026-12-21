@@ -6,7 +6,10 @@ package rustfs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 )
 
 // SiteReplicationSite models a peer site as accepted by the
@@ -101,17 +104,187 @@ func (c *RustfsAdmin) EditPeer(ctx context.Context, peer SiteReplicationPeerEdit
 	return c.siteReplicationWrite(ctx, "site-replication/edit", body)
 }
 
+// FeatureSiteReplicationRemoveV2 is the RustFS 1.1.0 durable site-removal
+// route (PUT /rustfs/admin/v3/site-replication/remove-v2) with dry-run and
+// execute phases.
+const FeatureSiteReplicationRemoveV2 Feature = "site replication remove-v2"
+
+// FeatureSiteReplicationRemoveV2Capabilities is the RustFS 1.1.0 capability
+// probe that advertises durable site removal
+// (GET /rustfs/admin/v3/site-replication/remove-v2/capabilities).
+const FeatureSiteReplicationRemoveV2Capabilities Feature = "site replication remove-v2 capabilities"
+
+// SiteReplicationRemoveV2Capabilities is the subset of the remove-v2
+// capability response the provider uses to decide between the durable v2 flow
+// and the legacy remove route. RustFS 1.1.0 answers
+// {"contractVersion":2,"durableCleanup":true}.
+type SiteReplicationRemoveV2Capabilities struct {
+	ContractVersion int  `json:"contractVersion"`
+	DurableCleanup  bool `json:"durableCleanup"`
+}
+
+func (c SiteReplicationRemoveV2Capabilities) supportsRemoveV2() bool {
+	return c.ContractVersion == 2 && c.DurableCleanup
+}
+
+// Modes accepted by the remove-v2 route. They follow the site-replication
+// repair convention: a dry-run plans and returns a preflight token, and
+// execute repeats the request with the same operation id, sites and token.
+const (
+	SiteReplicationRemoveV2DryRun  = "dry-run"
+	SiteReplicationRemoveV2Execute = "execute"
+)
+
+// SiteReplicationRemoveV2Request is the body of site-replication/remove-v2.
+// Field names follow the server's camelCase contract.
+type SiteReplicationRemoveV2Request struct {
+	Mode                string   `json:"mode"`
+	Sites               []string `json:"sites,omitempty"`
+	All                 bool     `json:"all,omitempty"`
+	DecommissionedSites []string `json:"decommissionedSites,omitempty"`
+	OperationID         string   `json:"operationId,omitempty"`
+	PreflightToken      string   `json:"preflightToken,omitempty"`
+}
+
+// SiteReplicationRemoveV2Status is the response of both the dry-run and the
+// execute phase of site-replication/remove-v2.
+type SiteReplicationRemoveV2Status struct {
+	ContractVersion             int      `json:"contractVersion"`
+	OperationID                 string   `json:"operationId"`
+	Status                      string   `json:"status"`
+	PreflightToken              string   `json:"preflightToken"`
+	RemovedDeploymentIDs        []string `json:"removedDeploymentIds"`
+	DecommissionedDeploymentIDs []string `json:"decommissionedDeploymentIds"`
+	PendingPeers                []string `json:"pendingPeers"`
+	LocalCleanupComplete        bool     `json:"localCleanupComplete"`
+	Errors                      []string `json:"errors"`
+}
+
 // RemovePeer removes peers from the site-replication group. The public remove
 // route notifies every remaining peer; site-replication/peer/remove is the
 // peer-side delivery used by that notification and is not a substitute.
+//
+// On RustFS 1.1.0 the provider uses the durable remove-v2 flow: probe
+// capabilities, dry-run the requested site list, then execute with the same
+// site list, operation id and preflight token. Servers that do not advertise
+// remove-v2 (or answer the probe as an unimplemented/missing route) fall back
+// to the legacy PUT site-replication/remove route with {"sites":[...]}. Once
+// the capability is supported, a dry-run failure is returned without falling
+// back to legacy or executing; a successful dry-run is never followed by a
+// legacy fallback.
 func (c *RustfsAdmin) RemovePeer(ctx context.Context, names []string) error {
+	// Keep one immutable snapshot: dry-run and execute must carry the exact
+	// same site list even if the caller mutates its slice in between.
+	sites := make([]string, len(names))
+	copy(sites, names)
+
+	capabilities, err := c.siteReplicationRemoveV2Capabilities(ctx)
+	if err != nil {
+		if siteReplicationRemoveV2ProbeFallback(err) {
+			return c.removePeerLegacy(ctx, sites)
+		}
+		return err
+	}
+	if !capabilities.supportsRemoveV2() {
+		return c.removePeerLegacy(ctx, sites)
+	}
+
+	dryRun, err := c.siteReplicationRemoveV2(ctx, SiteReplicationRemoveV2Request{
+		Mode:  SiteReplicationRemoveV2DryRun,
+		Sites: sites,
+	})
+	if err != nil {
+		return err
+	}
+	if dryRun.OperationID == "" || dryRun.PreflightToken == "" {
+		return errors.New("site replication remove-v2 dry-run did not return an operationId and preflightToken")
+	}
+
+	result, err := c.siteReplicationRemoveV2(ctx, SiteReplicationRemoveV2Request{
+		Mode:           SiteReplicationRemoveV2Execute,
+		Sites:          sites,
+		OperationID:    dryRun.OperationID,
+		PreflightToken: dryRun.PreflightToken,
+	})
+	if err != nil {
+		return err
+	}
+	if result.Status != "success" || len(result.Errors) > 0 {
+		detail := strings.Join(result.Errors, "; ")
+		if detail == "" {
+			detail = "no error detail"
+		}
+		return fmt.Errorf("site replication remove-v2 did not complete: status %q: %s", result.Status, detail)
+	}
+	return nil
+}
+
+// siteReplicationRemoveV2Capabilities reads the remove-v2 capability probe. It
+// deliberately does not call CheckFeature: older servers must fall back to the
+// legacy route instead of failing before the probe.
+func (c *RustfsAdmin) siteReplicationRemoveV2Capabilities(ctx context.Context) (SiteReplicationRemoveV2Capabilities, error) {
+	resp, err := c.doRequest(ctx, RequestData{
+		Method:  http.MethodGet,
+		RelPath: "site-replication/remove-v2/capabilities",
+	})
+	if err != nil {
+		return SiteReplicationRemoveV2Capabilities{}, err
+	}
+	defer drainClose(resp)
+
+	var capabilities SiteReplicationRemoveV2Capabilities
+	if err := json.NewDecoder(resp.Body).Decode(&capabilities); err != nil {
+		return SiteReplicationRemoveV2Capabilities{}, fmt.Errorf("decode site replication remove-v2 capabilities: %w", err)
+	}
+	return capabilities, nil
+}
+
+func (c *RustfsAdmin) siteReplicationRemoveV2(ctx context.Context, request SiteReplicationRemoveV2Request) (SiteReplicationRemoveV2Status, error) {
+	body, err := json.Marshal(request)
+	if err != nil {
+		return SiteReplicationRemoveV2Status{}, err
+	}
+	resp, err := c.doRequest(ctx, RequestData{
+		Method:  http.MethodPut,
+		RelPath: "site-replication/remove-v2",
+		Content: body,
+	})
+	if err != nil {
+		return SiteReplicationRemoveV2Status{}, err
+	}
+	defer drainClose(resp)
+
+	var status SiteReplicationRemoveV2Status
+	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
+		return SiteReplicationRemoveV2Status{}, fmt.Errorf("decode site replication remove-v2 response: %w", err)
+	}
+	return status, nil
+}
+
+func (c *RustfsAdmin) removePeerLegacy(ctx context.Context, sites []string) error {
 	body, err := json.Marshal(struct {
 		Sites []string `json:"sites"`
-	}{Sites: names})
+	}{Sites: sites})
 	if err != nil {
 		return err
 	}
 	return c.siteReplicationWrite(ctx, "site-replication/remove", body)
+}
+
+// siteReplicationRemoveV2ProbeFallback reports whether the capability probe
+// failed because the route is missing or explicitly unimplemented. Transport
+// errors, authentication failures and unexpected server errors are surfaced
+// instead of silently choosing the legacy route.
+func siteReplicationRemoveV2ProbeFallback(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.StatusCode {
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented, http.StatusUpgradeRequired:
+		return true
+	}
+	return strings.EqualFold(apiErr.Code, "NotImplemented")
 }
 
 func (c *RustfsAdmin) SiteReplicationInfo(ctx context.Context) (SiteReplicationInfo, error) {
@@ -346,6 +519,15 @@ func init() {
 	})
 	registerFeature(FeatureSiteReplicationResync, featureSpec{
 		route: "PUT /rustfs/admin/v3/site-replication/resync/op",
+	})
+	minRemoveV2 := &Version{Major: 1, Minor: 1, Patch: 0, Raw: "1.1.0"}
+	registerFeature(FeatureSiteReplicationRemoveV2, featureSpec{
+		route:      "PUT /rustfs/admin/v3/site-replication/remove-v2",
+		minVersion: minRemoveV2,
+	})
+	registerFeature(FeatureSiteReplicationRemoveV2Capabilities, featureSpec{
+		route:      "GET /rustfs/admin/v3/site-replication/remove-v2/capabilities",
+		minVersion: minRemoveV2,
 	})
 }
 

@@ -6,10 +6,12 @@ package provider
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
@@ -26,6 +28,14 @@ func TestBucketDurabilityResourceSchema(t *testing.T) {
 			t.Errorf("missing schema attribute %q", attr)
 		}
 	}
+	mode, ok := attrs["mode"].(schema.StringAttribute)
+	if !ok {
+		t.Fatal("mode must be a schema.StringAttribute")
+	}
+	assertStringEnumValidator(t, mode.Validators, "file-sync", "bogus")
+	if len(mode.PlanModifiers) != 0 {
+		t.Error("mode must not carry RequiresReplace: changing it updates the override in place")
+	}
 }
 
 func TestBucketDurabilityResourceMetadata(t *testing.T) {
@@ -40,9 +50,13 @@ func TestBucketDurabilityResourceMetadata(t *testing.T) {
 // durabilityLifecycleModel is a plan/state value with every required attribute
 // set; the framework cannot convert a model that leaves bucket or mode null.
 func durabilityLifecycleModel() *BucketDurabilityResourceModel {
+	return durabilityModeModel("strict")
+}
+
+func durabilityModeModel(mode string) *BucketDurabilityResourceModel {
 	return &BucketDurabilityResourceModel{
 		Bucket: types.StringValue("tf-test"),
-		Mode:   types.StringValue("strict"),
+		Mode:   types.StringValue(mode),
 	}
 }
 
@@ -206,6 +220,140 @@ func TestBucketDurabilityResourceLifecyclePaths(t *testing.T) {
 
 		assertErrorDiagnostic(t, resp.Diagnostics, "Error updating bucket durability", "Could not update bucket durability, unexpected error: ")
 		assertStateString(t, resp.State, path.Root("mode"), "strict")
+	})
+
+	t.Run("create: old server rejects file-sync before PUT and writes no state", func(t *testing.T) {
+		client, recorder := routedClient(t, requestRoute{
+			method:       http.MethodGet,
+			pathContains: "/admin/v3/healthinfo",
+			status:       http.StatusOK,
+			body:         `{"version":"refs/tags/1.0.7"}`,
+		})
+		h := newCRUDHarness(t, NewBucketDurabilityResource(), client)
+		plan := durabilityModeModel("file-sync")
+
+		resp := h.create(plan)
+
+		assertErrorDiagnostic(t, resp.Diagnostics, "Unsupported bucket durability mode", "file-sync requires RustFS 1.1.0 or later")
+		if detail := resp.Diagnostics[0].Detail(); !strings.Contains(detail, "1.0.7") {
+			t.Errorf("diagnostic detail %q does not quote the server version", detail)
+		}
+		recorder.assertNoRequest(t, "PUT")
+		h.assertNoPartialState(resp, plan)
+	})
+
+	t.Run("create: 1.1.0 accepts file-sync", func(t *testing.T) {
+		client, recorder := routedClient(t,
+			requestRoute{
+				method:       http.MethodGet,
+				pathContains: "/admin/v3/healthinfo",
+				status:       http.StatusOK,
+				body:         `{"version":"refs/tags/1.1.0"}`,
+			},
+			requestRoute{
+				method:       http.MethodPut,
+				pathContains: "/bucket-durability/tf-test",
+				status:       http.StatusOK,
+				body:         `{"bucket":"tf-test","mode":"file-sync"}`,
+			},
+		)
+		h := newCRUDHarness(t, NewBucketDurabilityResource(), client)
+
+		resp := h.create(durabilityModeModel("file-sync"))
+
+		requireNoDiagnostics(t, resp.Diagnostics)
+		recorder.assertRequest(t, "/admin/v3/healthinfo")
+		recorder.assertRequest(t, "PUT")
+		assertStateString(t, resp.State, path.Root("mode"), "file-sync")
+	})
+
+	t.Run("create: old server still accepts strict without a version check", func(t *testing.T) {
+		client, recorder := routedClient(t, requestRoute{
+			method:       http.MethodPut,
+			pathContains: "/bucket-durability/tf-test",
+			status:       http.StatusOK,
+			body:         `{"bucket":"tf-test","mode":"strict"}`,
+		})
+		h := newCRUDHarness(t, NewBucketDurabilityResource(), client)
+
+		resp := h.create(durabilityModeModel("strict"))
+
+		requireNoDiagnostics(t, resp.Diagnostics)
+		recorder.assertNoRequest(t, "/healthinfo")
+		recorder.assertRequest(t, "PUT")
+		assertStateString(t, resp.State, path.Root("mode"), "strict")
+	})
+
+	t.Run("create: undeterminable version proceeds and lets the server decide", func(t *testing.T) {
+		client, recorder := routedClient(t,
+			requestRoute{
+				method:       http.MethodGet,
+				pathContains: "/admin/v3/healthinfo",
+				status:       http.StatusOK,
+				body:         `{"version":"nightly"}`,
+			},
+			requestRoute{
+				method:       http.MethodPut,
+				pathContains: "/bucket-durability/tf-test",
+				status:       http.StatusOK,
+				body:         `{"bucket":"tf-test","mode":"file-sync"}`,
+			},
+		)
+		h := newCRUDHarness(t, NewBucketDurabilityResource(), client)
+
+		resp := h.create(durabilityModeModel("file-sync"))
+
+		requireNoDiagnostics(t, resp.Diagnostics)
+		recorder.assertRequest(t, "/admin/v3/healthinfo")
+		recorder.assertRequest(t, "PUT")
+		assertStateString(t, resp.State, path.Root("mode"), "file-sync")
+	})
+
+	t.Run("update: old server rejects file-sync before PUT and keeps the prior state", func(t *testing.T) {
+		client, recorder := routedClient(t, requestRoute{
+			method:       http.MethodGet,
+			pathContains: "/admin/v3/healthinfo",
+			status:       http.StatusOK,
+			body:         `{"version":"refs/tags/1.0.7"}`,
+		})
+		h := newCRUDHarness(t, NewBucketDurabilityResource(), client)
+
+		plan := durabilityModeModel("file-sync")
+		state := durabilityModeModel("strict")
+
+		resp := h.update(plan, state)
+
+		assertErrorDiagnostic(t, resp.Diagnostics, "Unsupported bucket durability mode", "file-sync requires RustFS 1.1.0 or later")
+		if detail := resp.Diagnostics[0].Detail(); !strings.Contains(detail, "1.0.7") {
+			t.Errorf("diagnostic detail %q does not quote the server version", detail)
+		}
+		recorder.assertNoRequest(t, "PUT")
+		assertStateString(t, resp.State, path.Root("mode"), "strict")
+	})
+
+	t.Run("update: 1.1.0 accepts file-sync", func(t *testing.T) {
+		client, recorder := routedClient(t,
+			requestRoute{
+				method:       http.MethodGet,
+				pathContains: "/admin/v3/healthinfo",
+				status:       http.StatusOK,
+				body:         `{"version":"refs/tags/1.1.0"}`,
+			},
+			requestRoute{
+				method:       http.MethodPut,
+				pathContains: "/bucket-durability/tf-test",
+				status:       http.StatusOK,
+				body:         `{"bucket":"tf-test","mode":"file-sync"}`,
+			},
+		)
+		h := newCRUDHarness(t, NewBucketDurabilityResource(), client)
+
+		resp := h.update(durabilityModeModel("file-sync"), durabilityModeModel("strict"))
+
+		requireNoDiagnostics(t, resp.Diagnostics)
+		recorder.assertRequest(t, "/admin/v3/healthinfo")
+		recorder.assertRequest(t, "PUT")
+		assertStateString(t, resp.State, path.Root("mode"), "file-sync")
 	})
 
 	t.Run("configure: rejects foreign provider data", func(t *testing.T) {

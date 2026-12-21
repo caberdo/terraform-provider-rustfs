@@ -53,6 +53,39 @@ func TestAccBucketDurability_basic(t *testing.T) {
 	})
 }
 
+// TestAccBucketDurability_fileSync proves the RustFS 1.1.0 file-sync mode is
+// accepted on the existing bucket-durability route. Older matrix cells skip
+// instead of failing the apply; the version-aware rejection is covered by
+// TestBucketDurabilityResourceLifecyclePaths.
+func TestAccBucketDurability_fileSync(t *testing.T) {
+	testAccSkipUnlessServerVersion(t, rustfs.Version{Major: 1, Minor: 1, Patch: 0})
+	bucketName := fmt.Sprintf("tf-test-durability-filesync-%d", acctest.RandInt())
+	resourceName := "rustfs_bucket_durability.test"
+
+	resource.ParallelTest(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckBucketDurabilityDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccBucketDurabilityConfig(bucketName, "file-sync"),
+				Check: resource.ComposeTestCheckFunc(
+					testAccCheckBucketDurabilityExists(resourceName),
+					resource.TestCheckResourceAttr(resourceName, "mode", "file-sync"),
+				),
+			},
+			{
+				Config:             testAccBucketDurabilityConfig(bucketName, "file-sync"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PostApplyPreRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+			},
+		},
+	})
+}
+
 func TestAccBucketDurability_update(t *testing.T) {
 	bucketName := fmt.Sprintf("tf-test-durability-%d", acctest.RandInt())
 	otherBucketName := bucketName + "-other"

@@ -44,6 +44,19 @@ const (
 	adminSigningService = "s3"
 )
 
+// signingScope is the SigV4 credential-scope service and region a request is
+// signed with. Admin requests keep the historical us-east-01/s3 scope; service
+// clients sign with their own service and region (default us-east-1).
+type signingScope struct {
+	service string
+	region  string
+}
+
+var adminSigningScope = signingScope{
+	service: adminSigningService,
+	region:  adminSigningRegion,
+}
+
 type RustfsAdminConfig struct {
 	AccessKey    string
 	AccessSecret string
@@ -84,6 +97,10 @@ type RustfsAdmin struct {
 	userAgent          string
 	retryMaxAttempts   int
 	retryBaseDelay     time.Duration
+	// versionCache is pointer-held so copying a RustfsAdmin (returned by value
+	// from New) shares one mutex-guarded server-version cache instead of
+	// copying a mutex. New always initialises it.
+	versionCache *serverVersionCache
 }
 
 type RequestData struct {
@@ -201,6 +218,7 @@ func New(config *RustfsAdminConfig) (client RustfsAdmin) {
 	if client.retryBaseDelay <= 0 {
 		client.retryBaseDelay = defaultRetryBaseDelay
 	}
+	client.versionCache = &serverVersionCache{}
 	return
 }
 
@@ -231,7 +249,17 @@ func (c *RustfsAdmin) doRequest(ctx context.Context, reqData RequestData) (*http
 // send performs one admin or direct request, retrying a transient answer while
 // the request class and the caller's context allow it. The request is rebuilt
 // for every attempt from reqData, so the payload is replayed byte for byte.
-func (c *RustfsAdmin) send(ctx context.Context, reqData RequestData, direct bool) (res *http.Response, err error) {
+// Admin requests keep the historical us-east-01/s3 signing scope; direct
+// requests target the host root.
+func (c *RustfsAdmin) send(ctx context.Context, reqData RequestData, direct bool) (*http.Response, error) {
+	return c.sendSigned(ctx, reqData, direct, direct, adminSigningScope)
+}
+
+// sendSigned is the shared transport loop for admin/direct requests and
+// ServiceClient calls. direct targets the host root instead of the admin API
+// base; strictStatus keeps DoDirectRequest's historical 200/204-only success
+// (admin and ServiceClient calls accept any 2xx).
+func (c *RustfsAdmin) sendSigned(ctx context.Context, reqData RequestData, direct, strictStatus bool, scope signingScope) (res *http.Response, err error) {
 	attempts := c.retryMaxAttempts
 	if attempts < 1 {
 		attempts = 1
@@ -239,9 +267,9 @@ func (c *RustfsAdmin) send(ctx context.Context, reqData RequestData, direct bool
 	for attempt := 0; ; attempt++ {
 		var req *http.Request
 		if direct {
-			req, err = c.createDirectRequest(ctx, reqData)
+			req, err = c.createRootRequest(ctx, reqData, scope)
 		} else {
-			req, err = c.createRequest(ctx, reqData)
+			req, err = c.createAdminRequest(ctx, reqData, scope)
 		}
 		if err != nil {
 			return nil, err
@@ -259,7 +287,7 @@ func (c *RustfsAdmin) send(ctx context.Context, reqData RequestData, direct bool
 			continue
 		}
 
-		if okAdminStatus(res.StatusCode, direct) {
+		if okSignedStatus(res.StatusCode, direct, strictStatus) {
 			return res, nil
 		}
 
@@ -282,10 +310,11 @@ func (c *RustfsAdmin) send(ctx context.Context, reqData RequestData, direct bool
 	}
 }
 
-// okAdminStatus reports the statuses each request kind treats as success: the
-// admin API accepts any 2xx, DoDirectRequest has always required 200 or 204.
-func okAdminStatus(status int, direct bool) bool {
-	if direct {
+// okSignedStatus reports the statuses each request kind treats as success:
+// admin and ServiceClient calls accept any 2xx, DoDirectRequest has always
+// required 200 or 204.
+func okSignedStatus(status int, direct, strictStatus bool) bool {
+	if direct && strictStatus {
 		return status == http.StatusOK || status == http.StatusNoContent
 	}
 	return status <= 299
@@ -351,13 +380,29 @@ func (c *RustfsAdmin) adminURL(ctx context.Context, version string) (string, err
 	return c.adminBaseURL + "/" + version, nil
 }
 
+// createRequest builds one request against the versioned admin API base,
+// signed with the historical admin credential scope.
 func (c *RustfsAdmin) createRequest(ctx context.Context, request RequestData) (*http.Request, error) {
+	return c.createAdminRequest(ctx, request, adminSigningScope)
+}
+
+func (c *RustfsAdmin) createAdminRequest(ctx context.Context, request RequestData, scope signingScope) (*http.Request, error) {
 	// Initialize a new HTTP request for the method.
 	adminURL, err := c.adminURL(ctx, request.Version)
 	if err != nil {
 		return nil, err
 	}
-	urlStr := adminURL + "/" + request.RelPath
+	return c.newSignedRequest(ctx, adminURL+"/"+request.RelPath, request, scope)
+}
+
+func queryEncode(values url.Values) string {
+	return strings.ReplaceAll(values.Encode(), "+", "%20")
+}
+
+// newSignedRequest builds a request against urlStr. RelPath is concatenated
+// verbatim by the caller, so pre-escaped path segments (such as the S3 Vectors
+// /tags/{resourceArn} routes) reach the wire exactly as the caller encoded them.
+func (c *RustfsAdmin) newSignedRequest(ctx context.Context, urlStr string, request RequestData, scope signingScope) (*http.Request, error) {
 	// If there are any query values, add them to the end.
 	if len(request.QueryValues) > 0 {
 		urlStr = urlStr + "?" + queryEncode(request.QueryValues)
@@ -371,17 +416,18 @@ func (c *RustfsAdmin) createRequest(ctx context.Context, request RequestData) (*
 		req.ContentLength = int64(length)
 	}
 	req.Header.Set("User-Agent", c.userAgent)
-	if err := c.signRequest(ctx, req, request.Content); err != nil {
+	for key, values := range request.CustomHeaders {
+		for _, value := range values {
+			req.Header.Add(key, value)
+		}
+	}
+	if err := c.signRequest(ctx, req, request.Content, scope); err != nil {
 		return nil, err
 	}
 	return req, nil
 }
 
-func queryEncode(values url.Values) string {
-	return strings.ReplaceAll(values.Encode(), "+", "%20")
-}
-
-func (c *RustfsAdmin) signRequest(ctx context.Context, req *http.Request, content []byte) error {
+func (c *RustfsAdmin) signRequest(ctx context.Context, req *http.Request, content []byte, scope signingScope) error {
 	sum := sha256.Sum256(content)
 	payloadHash := hex.EncodeToString(sum[:])
 	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
@@ -392,7 +438,7 @@ func (c *RustfsAdmin) signRequest(ctx context.Context, req *http.Request, conten
 		SessionToken:    c.sessionToken,
 	}
 	signer := v4.NewSigner()
-	return signer.SignHTTP(ctx, credentials, req, payloadHash, adminSigningService, adminSigningRegion, time.Now().UTC())
+	return signer.SignHTTP(ctx, credentials, req, payloadHash, scope.service, scope.region, time.Now().UTC())
 }
 
 func (c *RustfsAdmin) DoDirectRequest(ctx context.Context, request RequestData) (*http.Response, error) {
@@ -406,24 +452,12 @@ func (c *RustfsAdmin) DoDirectRequest(ctx context.Context, request RequestData) 
 }
 
 // createDirectRequest builds a request against the host root instead of the
-// admin API base, for the few routes that live outside it (metrics, health).
+// admin API base, for the few routes that live outside it (metrics, health),
+// signed with the historical admin scope.
 func (c *RustfsAdmin) createDirectRequest(ctx context.Context, request RequestData) (*http.Request, error) {
-	urlStr := c.rootURL + "/" + request.RelPath
-	// If there are any query values, add them to the end.
-	if len(request.QueryValues) > 0 {
-		urlStr = urlStr + "?" + queryEncode(request.QueryValues)
-	}
+	return c.createRootRequest(ctx, request, adminSigningScope)
+}
 
-	req, err := http.NewRequestWithContext(ctx, request.Method, urlStr, bytes.NewReader(request.Content))
-	if err != nil {
-		return nil, err
-	}
-	if length := len(request.Content); length > 0 {
-		req.ContentLength = int64(length)
-	}
-	req.Header.Set("User-Agent", c.userAgent)
-	if err := c.signRequest(ctx, req, request.Content); err != nil {
-		return nil, err
-	}
-	return req, nil
+func (c *RustfsAdmin) createRootRequest(ctx context.Context, request RequestData, scope signingScope) (*http.Request, error) {
+	return c.newSignedRequest(ctx, c.rootURL+"/"+request.RelPath, request, scope)
 }

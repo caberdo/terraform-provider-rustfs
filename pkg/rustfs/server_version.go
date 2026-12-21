@@ -282,22 +282,91 @@ func IsUnsupportedFeature(err error) bool {
 	return errors.As(err, &unsupported)
 }
 
+// serverVersionCache holds the single GET /v3/healthinfo result a client uses
+// for version gating. It is stored behind a pointer on RustfsAdmin so copying
+// the client shares the cache and its mutex instead of copying either.
+type serverVersionCache struct {
+	mu      sync.Mutex
+	loaded  bool
+	version Version
+	raw     string
+	err     error
+}
+
 // ServerVersion returns the version RustFS reports on GET /v3/healthinfo, both
 // parsed and exactly as reported. The raw string is returned even when it
-// cannot be parsed, so diagnostics can quote the server verbatim.
+// cannot be parsed, so diagnostics can quote the server verbatim. A successful
+// healthinfo response (including an unparseable or missing version) is cached
+// for the lifetime of the client; transport/HTTP failures are not cached so a
+// later call can retry.
 func (c *RustfsAdmin) ServerVersion(ctx context.Context) (Version, string, error) {
+	if c.versionCache == nil {
+		version, raw, err, _ := c.fetchServerVersion(ctx)
+		return version, raw, err
+	}
+
+	cache := c.versionCache
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.loaded {
+		return cache.version, cache.raw, cache.err
+	}
+
+	version, raw, err, cacheable := c.fetchServerVersion(ctx)
+	if cacheable {
+		cache.loaded = true
+		cache.version = version
+		cache.raw = raw
+		cache.err = err
+	}
+	return version, raw, err
+}
+
+// fetchServerVersion performs the one healthinfo read. cacheable is false only
+// when the HTTP request itself failed, so an unreachable server can recover on
+// a later call.
+func (c *RustfsAdmin) fetchServerVersion(ctx context.Context) (version Version, raw string, err error, cacheable bool) {
 	info, err := c.GetHealthInfo(ctx)
 	if err != nil {
-		return Version{}, "", err
+		return Version{}, "", err, false
 	}
 
-	raw := strings.TrimSpace(info.Version)
+	raw = strings.TrimSpace(info.Version)
 	if raw == "" {
-		return Version{}, "", errors.New("the server did not report a version")
+		return Version{}, "", errors.New("the server did not report a version"), true
 	}
 
-	version, err := ParseServerVersion(raw)
-	return version, raw, err
+	version, err = ParseServerVersion(raw)
+	return version, raw, err, true
+}
+
+// CheckFeature reports whether the server is known to implement feature. A
+// feature without a minVersion, or a server whose version cannot be determined,
+// makes no proactive claim and returns nil; the request itself still converts
+// a 501/511 answer into an *UnsupportedFeatureError. When the cached server
+// version is older than the feature's minVersion, CheckFeature returns a
+// version-aware *UnsupportedFeatureError before any request is sent.
+func (c *RustfsAdmin) CheckFeature(ctx context.Context, feature Feature) error {
+	spec := featureSpecFor(feature)
+	if spec.minVersion == nil {
+		return nil
+	}
+
+	version, _, err := c.ServerVersion(ctx)
+	if err != nil {
+		return nil
+	}
+	if version.AtLeast(*spec.minVersion) {
+		return nil
+	}
+
+	return &UnsupportedFeatureError{
+		Feature:       feature,
+		Route:         spec.route,
+		APIVersion:    spec.apiVersion(),
+		ServerVersion: version.String(),
+		MinVersion:    spec.minVersion,
+	}
 }
 
 // isUnsupportedRoute reports whether err is the server's answer for a route it

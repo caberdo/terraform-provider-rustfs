@@ -108,3 +108,39 @@ func TestDeleteBucketDurability(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+func TestSetBucketDurabilityFileSync(t *testing.T) {
+	var gotPath, gotBody string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"bucket":"mybucket","mode":"file-sync"}`))
+	}))
+	defer server.Close()
+	c := New(&RustfsAdminConfig{
+		AccessKey:    "admin",
+		AccessSecret: "secret",
+		Endpoint:     strings.TrimPrefix(server.URL, "http://"),
+	})
+	d, err := c.SetBucketDurability(context.Background(), "mybucket", BucketDurability{Bucket: "mybucket", Mode: "file-sync"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(gotPath, "/rustfs/admin/v3/bucket-durability/mybucket") {
+		t.Errorf("wrong path: %s", gotPath)
+	}
+	if !strings.Contains(gotBody, `"mode":"file-sync"`) {
+		t.Errorf("wrong body: %s", gotBody)
+	}
+	if d.Mode != "file-sync" {
+		t.Errorf("mode = %q, want file-sync", d.Mode)
+	}
+}
+
+func TestBucketDurabilityFileSyncFeatureSpec(t *testing.T) {
+	if got, want := FeatureBucketDurabilityFileSync.Route(), "PUT /rustfs/admin/v3/bucket-durability/{bucket}"; got != want {
+		t.Errorf("route = %q, want %q", got, want)
+	}
+}

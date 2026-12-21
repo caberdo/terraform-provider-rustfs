@@ -6,10 +6,12 @@ package rustfs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -101,12 +103,19 @@ func TestEditPeer(t *testing.T) {
 func TestRemovePeer(t *testing.T) {
 	var gotPath, gotBody string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A 1.0.x server does not serve the v2 capability route, so RemovePeer
+		// falls back to the legacy remove route.
+		if r.Method == http.MethodGet && r.URL.Path == siteReplicationRemoveV2CapabilitiesPath {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>`))
+			return
+		}
 		gotPath = r.URL.Path
 		gotBody = readRequestBody(r)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
-	c := testSiteReplicationClient(server)
+	c := testSiteReplicationRemoveClient(server)
 
 	if err := c.RemovePeer(context.Background(), []string{"peer"}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -361,6 +370,470 @@ func testSiteReplicationClient(server *httptest.Server) RustfsAdmin {
 	})
 	c.accessSecret = "secret"
 	return c
+}
+
+func testSiteReplicationRemoveClient(server *httptest.Server) RustfsAdmin {
+	return New(&RustfsAdminConfig{
+		Endpoint:         server.Listener.Addr().String(),
+		AccessKey:        "admin",
+		AccessSecret:     "secret",
+		RetryMaxAttempts: 1,
+	})
+}
+
+const (
+	siteReplicationRemoveV2CapabilitiesPath = "/rustfs/admin/v3/site-replication/remove-v2/capabilities"
+	siteReplicationRemoveV2Path             = "/rustfs/admin/v3/site-replication/remove-v2"
+	siteReplicationLegacyRemovePath         = "/rustfs/admin/v3/site-replication/remove"
+)
+
+type siteRemoveRequest struct {
+	method string
+	path   string
+	body   string
+}
+
+func recordSiteRemoveRequest(requests *[]siteRemoveRequest, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	*requests = append(*requests, siteRemoveRequest{
+		method: r.Method,
+		path:   r.URL.Path,
+		body:   string(body),
+	})
+}
+
+const (
+	siteRemoveDryRunReply = `{"contractVersion":2,"operationId":"op-1","status":"planned",` +
+		`"preflightToken":"tok-1","removedDeploymentIds":[],"decommissionedDeploymentIds":[],` +
+		`"pendingPeers":[],"localCleanupComplete":false,"errors":[]}`
+	siteRemoveSuccessReply = `{"contractVersion":2,"operationId":"op-1","status":"success",` +
+		`"preflightToken":"tok-1","removedDeploymentIds":["dep-peer"],"decommissionedDeploymentIds":["dep-peer"],` +
+		`"pendingPeers":[],"localCleanupComplete":true,"errors":[]}`
+	siteRemoveCapabilitiesReply = `{"contractVersion":2,"durableCleanup":true}`
+)
+
+func TestRemovePeerV2FeatureSpecs(t *testing.T) {
+	checks := []struct {
+		feature Feature
+		route   string
+	}{
+		{FeatureSiteReplicationRemoveV2, "PUT /rustfs/admin/v3/site-replication/remove-v2"},
+		{FeatureSiteReplicationRemoveV2Capabilities, "GET /rustfs/admin/v3/site-replication/remove-v2/capabilities"},
+	}
+	for _, check := range checks {
+		if got := check.feature.Route(); got != check.route {
+			t.Errorf("%s route = %q, want %q", check.feature, got, check.route)
+		}
+		spec := featureSpecFor(check.feature)
+		if spec.minVersion == nil || spec.minVersion.String() != "1.1.0" {
+			t.Errorf("%s minVersion = %v, want 1.1.0", check.feature, spec.minVersion)
+		}
+		if spec.version != "" {
+			t.Errorf("%s version = %q, want the v3 default", check.feature, spec.version)
+		}
+	}
+}
+
+func TestRemovePeerV2Success(t *testing.T) {
+	var requests []siteRemoveRequest
+	names := []string{"peer"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		recordSiteRemoveRequest(&requests, r)
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == siteReplicationRemoveV2CapabilitiesPath:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, siteRemoveCapabilitiesReply)
+		case r.Method == http.MethodPut && r.URL.Path == siteReplicationRemoveV2Path:
+			body := requests[len(requests)-1].body
+			if strings.Contains(body, `"mode":"dry-run"`) {
+				// Mutate the caller's slice after the dry-run to prove the
+				// provider kept one immutable copy for the execute phase.
+				names[0] = "mutated"
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, siteRemoveDryRunReply)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, siteRemoveSuccessReply)
+		default:
+			t.Errorf("unexpected request in v2 success flow: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := testSiteReplicationRemoveClient(server)
+	if err := client.RemovePeer(context.Background(), names); err != nil {
+		t.Fatalf("RemovePeer: %v", err)
+	}
+
+	if len(requests) != 3 {
+		t.Fatalf("requests = %d (%+v), want capabilities + dry-run + execute", len(requests), requests)
+	}
+	if requests[0].method != http.MethodGet || requests[0].path != siteReplicationRemoveV2CapabilitiesPath {
+		t.Errorf("first request = %s %s, want capabilities GET", requests[0].method, requests[0].path)
+	}
+
+	var dryRun SiteReplicationRemoveV2Request
+	if err := json.Unmarshal([]byte(requests[1].body), &dryRun); err != nil {
+		t.Fatalf("dry-run body is not JSON: %v", err)
+	}
+	if requests[1].method != http.MethodPut || requests[1].path != siteReplicationRemoveV2Path {
+		t.Errorf("dry-run request = %s %s", requests[1].method, requests[1].path)
+	}
+	if dryRun.Mode != SiteReplicationRemoveV2DryRun {
+		t.Errorf("dry-run mode = %q, want dry-run", dryRun.Mode)
+	}
+	if len(dryRun.Sites) != 1 || dryRun.Sites[0] != "peer" {
+		t.Errorf("dry-run sites = %v, want [peer]", dryRun.Sites)
+	}
+	if dryRun.OperationID != "" || dryRun.PreflightToken != "" {
+		t.Errorf("dry-run unexpectedly carried operationId/preflightToken: %+v", dryRun)
+	}
+
+	var execute SiteReplicationRemoveV2Request
+	if err := json.Unmarshal([]byte(requests[2].body), &execute); err != nil {
+		t.Fatalf("execute body is not JSON: %v", err)
+	}
+	if execute.Mode != SiteReplicationRemoveV2Execute || execute.OperationID != "op-1" || execute.PreflightToken != "tok-1" {
+		t.Errorf("execute request = %+v, want mode=execute operationId=op-1 preflightToken=tok-1", execute)
+	}
+	if len(execute.Sites) != 1 || execute.Sites[0] != "peer" {
+		t.Errorf("execute sites = %v, want the immutable [peer] snapshot", execute.Sites)
+	}
+}
+
+func TestRemovePeerV2DryRunFailureDoesNotExecuteOrFallBack(t *testing.T) {
+	var requests []siteRemoveRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		recordSiteRemoveRequest(&requests, r)
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == siteReplicationRemoveV2CapabilitiesPath:
+			_, _ = io.WriteString(w, siteRemoveCapabilitiesReply)
+		case r.Method == http.MethodPut && r.URL.Path == siteReplicationRemoveV2Path:
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `<Error><Code>InvalidRequest</Code><Message>dry-run exploded</Message></Error>`)
+		default:
+			t.Errorf("unexpected request after dry-run failure: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer server.Close()
+
+	client := testSiteReplicationRemoveClient(server)
+	err := client.RemovePeer(context.Background(), []string{"peer"})
+	if err == nil || !strings.Contains(err.Error(), "dry-run exploded") {
+		t.Fatalf("RemovePeer error = %v, want the dry-run failure", err)
+	}
+	if !IsAPIErrorCode(err, "InvalidRequest") {
+		t.Errorf("error lost its APIError code: %v", err)
+	}
+	if len(requests) != 2 {
+		t.Errorf("requests = %d (%+v), want capabilities + dry-run only", len(requests), requests)
+	}
+}
+
+func TestRemovePeerV2DryRunMalformedDoesNotExecute(t *testing.T) {
+	var requests []siteRemoveRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		recordSiteRemoveRequest(&requests, r)
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == siteReplicationRemoveV2CapabilitiesPath:
+			_, _ = io.WriteString(w, siteRemoveCapabilitiesReply)
+		case r.Method == http.MethodPut && r.URL.Path == siteReplicationRemoveV2Path:
+			_, _ = io.WriteString(w, `{"contractVersion":2,"status":"planned"}`)
+		default:
+			t.Errorf("unexpected request after malformed dry-run: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer server.Close()
+
+	client := testSiteReplicationRemoveClient(server)
+	err := client.RemovePeer(context.Background(), []string{"peer"})
+	if err == nil || !strings.Contains(err.Error(), "did not return an operationId and preflightToken") {
+		t.Fatalf("RemovePeer error = %v, want a missing-token diagnostic", err)
+	}
+	if len(requests) != 2 {
+		t.Errorf("requests = %d (%+v), want capabilities + dry-run only", len(requests), requests)
+	}
+}
+
+func TestRemovePeerV2ExecuteFailureDoesNotFallBack(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     int
+		body       string
+		wantDetail string
+	}{
+		{
+			name:       "HTTP failure",
+			status:     http.StatusInternalServerError,
+			body:       `<Error><Code>InternalError</Code><Message>execute exploded</Message></Error>`,
+			wantDetail: "execute exploded",
+		},
+		{
+			name:   "partial status",
+			status: http.StatusOK,
+			body: `{"contractVersion":2,"operationId":"op-1","status":"Partial","preflightToken":"tok-1",` +
+				`"removedDeploymentIds":["dep-peer"],"decommissionedDeploymentIds":["dep-peer"],` +
+				`"pendingPeers":["dep-peer"],"localCleanupComplete":true,"errors":["peer b failed"]}`,
+			wantDetail: "peer b failed",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests []siteRemoveRequest
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				recordSiteRemoveRequest(&requests, r)
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == siteReplicationRemoveV2CapabilitiesPath:
+					_, _ = io.WriteString(w, siteRemoveCapabilitiesReply)
+				case r.Method == http.MethodPut && r.URL.Path == siteReplicationRemoveV2Path:
+					if strings.Contains(requests[len(requests)-1].body, `"mode":"dry-run"`) {
+						_, _ = io.WriteString(w, siteRemoveDryRunReply)
+						return
+					}
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, tc.body)
+				default:
+					t.Errorf("unexpected request after execute failure: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}))
+			defer server.Close()
+
+			client := testSiteReplicationRemoveClient(server)
+			err := client.RemovePeer(context.Background(), []string{"peer"})
+			if err == nil || !strings.Contains(err.Error(), tc.wantDetail) {
+				t.Fatalf("RemovePeer error = %v, want detail %q", err, tc.wantDetail)
+			}
+			if len(requests) != 3 {
+				t.Errorf("requests = %d (%+v), want capabilities + dry-run + execute", len(requests), requests)
+			}
+			for _, req := range requests {
+				if req.path == siteReplicationLegacyRemovePath {
+					t.Error("execute failure fell back to the legacy remove route")
+				}
+			}
+		})
+	}
+}
+
+func TestRemovePeerFallsBackToLegacyOnUnsupportedCapabilities(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "old contract", status: http.StatusOK, body: `{"contractVersion":1,"durableCleanup":true}`},
+		{name: "durable cleanup false", status: http.StatusOK, body: `{"contractVersion":2,"durableCleanup":false}`},
+		{name: "missing fields", status: http.StatusOK, body: `{}`},
+		{name: "not found", status: http.StatusNotFound, body: `<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>`},
+		{name: "method not allowed", status: http.StatusMethodNotAllowed, body: `<Error><Code>MethodNotAllowed</Code><Message>not allowed</Message></Error>`},
+		{name: "not implemented status", status: http.StatusNotImplemented, body: `<Error><Code>NotImplemented</Code><Message>not implemented</Message></Error>`},
+		{name: "upgrade required", status: http.StatusUpgradeRequired, body: ``},
+		{name: "not implemented code", status: http.StatusBadRequest, body: `<Error><Code>NotImplemented</Code><Message>not implemented</Message></Error>`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests []siteRemoveRequest
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				recordSiteRemoveRequest(&requests, r)
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == siteReplicationRemoveV2CapabilitiesPath:
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, tc.body)
+				case r.Method == http.MethodPut && r.URL.Path == siteReplicationLegacyRemovePath:
+					w.WriteHeader(http.StatusOK)
+				default:
+					t.Errorf("unexpected request in legacy fallback: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+
+			client := testSiteReplicationRemoveClient(server)
+			if err := client.RemovePeer(context.Background(), []string{"peer"}); err != nil {
+				t.Fatalf("RemovePeer: %v", err)
+			}
+			if len(requests) != 2 {
+				t.Fatalf("requests = %d (%+v), want capabilities + legacy remove", len(requests), requests)
+			}
+			if requests[1].method != http.MethodPut || requests[1].path != siteReplicationLegacyRemovePath {
+				t.Errorf("fallback request = %s %s, want legacy PUT", requests[1].method, requests[1].path)
+			}
+			if requests[1].body != `{"sites":["peer"]}` {
+				t.Errorf("legacy remove body = %s, want the unchanged sites payload", requests[1].body)
+			}
+		})
+	}
+}
+
+func TestRemovePeerMalformedCapabilitiesIsAnError(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "invalid JSON", body: `{`},
+		{name: "wrong contract type", body: `{"contractVersion":"two","durableCleanup":true}`},
+		{name: "empty body", body: ``},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests []siteRemoveRequest
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				recordSiteRemoveRequest(&requests, r)
+				if r.Method == http.MethodGet && r.URL.Path == siteReplicationRemoveV2CapabilitiesPath {
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, tc.body)
+					return
+				}
+				t.Errorf("unexpected request after malformed capabilities: %s %s", r.Method, r.URL.Path)
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer server.Close()
+
+			client := testSiteReplicationRemoveClient(server)
+			err := client.RemovePeer(context.Background(), []string{"peer"})
+			if err == nil || !strings.Contains(err.Error(), "decode site replication remove-v2 capabilities") {
+				t.Fatalf("RemovePeer error = %v, want a decode error", err)
+			}
+			if len(requests) != 1 {
+				t.Errorf("requests = %d (%+v), want only the capability probe", len(requests), requests)
+			}
+		})
+	}
+}
+
+func TestRemovePeerUnexpectedCapabilityProbeErrorsSurface(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "unauthorized", status: http.StatusUnauthorized, body: `<Error><Code>AccessDenied</Code><Message>auth required</Message></Error>`},
+		{name: "forbidden", status: http.StatusForbidden, body: `<Error><Code>AccessDenied</Code><Message>denied</Message></Error>`},
+		{name: "server error", status: http.StatusInternalServerError, body: `<Error><Code>InternalError</Code><Message>probe exploded</Message></Error>`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests []siteRemoveRequest
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				recordSiteRemoveRequest(&requests, r)
+				if r.Method == http.MethodGet && r.URL.Path == siteReplicationRemoveV2CapabilitiesPath {
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, tc.body)
+					return
+				}
+				t.Errorf("probe error silently fell back: %s %s", r.Method, r.URL.Path)
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer server.Close()
+
+			client := testSiteReplicationRemoveClient(server)
+			err := client.RemovePeer(context.Background(), []string{"peer"})
+			if err == nil {
+				t.Fatal("expected the capability probe error to surface")
+			}
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != tc.status {
+				t.Errorf("error = %v, want API status %d", err, tc.status)
+			}
+			if len(requests) != 1 {
+				t.Errorf("requests = %d (%+v), want only the failed probe", len(requests), requests)
+			}
+		})
+	}
+
+	t.Run("transport error", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		endpoint := server.Listener.Addr().String()
+		server.Close()
+
+		client := New(&RustfsAdminConfig{
+			Endpoint:         endpoint,
+			AccessKey:        "admin",
+			AccessSecret:     "secret",
+			RetryMaxAttempts: 1,
+		})
+		err := client.RemovePeer(context.Background(), []string{"peer"})
+		if err == nil {
+			t.Fatal("expected the transport error to surface")
+		}
+		var apiErr *APIError
+		if errors.As(err, &apiErr) {
+			t.Errorf("transport error must not become an APIError: %v", err)
+		}
+	})
+}
+
+func TestRemovePeerDoesNotPersistNegativeCapabilities(t *testing.T) {
+	var (
+		mu              sync.Mutex
+		capabilityCalls int
+		legacyCalls     int
+		v2Calls         int
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == siteReplicationRemoveV2CapabilitiesPath:
+			capabilityCalls++
+			call := capabilityCalls
+			mu.Unlock()
+			if call == 1 {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>`)
+				return
+			}
+			_, _ = io.WriteString(w, siteRemoveCapabilitiesReply)
+		case r.Method == http.MethodPut && r.URL.Path == siteReplicationLegacyRemovePath:
+			legacyCalls++
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPut && r.URL.Path == siteReplicationRemoveV2Path:
+			v2Calls++
+			mu.Unlock()
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(body), `"mode":"dry-run"`) {
+				_, _ = io.WriteString(w, siteRemoveDryRunReply)
+				return
+			}
+			_, _ = io.WriteString(w, siteRemoveSuccessReply)
+		default:
+			mu.Unlock()
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer server.Close()
+
+	client := testSiteReplicationRemoveClient(server)
+	if err := client.RemovePeer(context.Background(), []string{"peer"}); err != nil {
+		t.Fatalf("first RemovePeer: %v", err)
+	}
+	if err := client.RemovePeer(context.Background(), []string{"peer"}); err != nil {
+		t.Fatalf("second RemovePeer: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if capabilityCalls != 2 {
+		t.Errorf("capability probes = %d, want 2 (negative result not cached)", capabilityCalls)
+	}
+	if legacyCalls != 1 {
+		t.Errorf("legacy calls = %d, want 1", legacyCalls)
+	}
+	if v2Calls != 2 {
+		t.Errorf("remove-v2 calls = %d, want dry-run + execute on the second call", v2Calls)
+	}
 }
 
 func readRequestBody(r *http.Request) string {

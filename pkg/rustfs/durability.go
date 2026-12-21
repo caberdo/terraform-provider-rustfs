@@ -10,14 +10,20 @@ import (
 
 // BucketDurability represents the per-bucket durability override in RustFS.
 // RustFS allows a bucket to override the process-wide durability mode with its
-// own "strict", "relaxed" or "none" tier. The override is stored in the bucket
-// metadata and consumed by the disk layer at commit points.
+// own "strict", "file-sync", "relaxed" or "none" tier. The override is stored
+// in the bucket metadata and consumed by the disk layer at commit points.
 type BucketDurability struct {
 	Bucket string `json:"bucket"`
 	// Mode is the bucket's own durability override. Valid values: strict,
-	// relaxed, none.
+	// file-sync (RustFS 1.1.0 and later), relaxed, none.
 	Mode string `json:"mode"`
 }
+
+// FeatureBucketDurabilityFileSync is the file-sync bucket durability mode
+// added in RustFS 1.1.0 on the existing durability route. The route itself is
+// shared with the modes older servers accept, so the resource checks this
+// feature only when the planned mode is file-sync.
+const FeatureBucketDurabilityFileSync Feature = "bucket durability file-sync"
 
 // GetBucketDurability returns the durability override for the given bucket. When
 // the bucket has no override (i.e. it inherits the process-wide mode), the
@@ -72,4 +78,11 @@ func (c *RustfsAdmin) DeleteBucketDurability(ctx context.Context, bucket string)
 	}
 	defer drainClose(resp)
 	return nil
+}
+
+func init() {
+	registerFeature(FeatureBucketDurabilityFileSync, featureSpec{
+		route:      "PUT /rustfs/admin/v3/bucket-durability/{bucket}",
+		minVersion: &Version{Major: 1, Minor: 1, Patch: 0, Raw: "1.1.0"},
+	})
 }
