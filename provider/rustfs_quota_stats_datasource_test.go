@@ -408,7 +408,7 @@ data "rustfs_quota_check" "test" {
 					resource.TestCheckResourceAttr(dataSourceName, "operation_size", "1024"),
 					resource.TestCheckResourceAttr(dataSourceName, "allowed", "true"),
 					resource.TestCheckResourceAttr(dataSourceName, "quota_limit", "1048576"),
-					resource.TestCheckResourceAttrSet(dataSourceName, "remaining_quota"),
+					testCheckQuotaCheckRemainingQuota(dataSourceName),
 				),
 			},
 		},
@@ -431,6 +431,76 @@ func testCheckQuotaStatsUsageNonZero(name string) resource.TestCheckFunc {
 			return fmt.Errorf("current_usage = %q, want a non-zero value", usage)
 		}
 		return nil
+	}
+}
+
+// testCheckQuotaCheckRemainingQuota asserts remaining_quota is reported whenever
+// the quota-check route reports a usage figure. A server may answer with usage
+// unknown (current_usage and remaining_quota both null) while the admission
+// decision and quota limit are still known: RustFS 1.1.0's quota-stats route
+// falls back to durable accounted usage while quota-check can still report
+// unknown. A missing remaining_quota next to a reported usage is a regression.
+func testCheckQuotaCheckRemainingQuota(name string) resource.TestCheckFunc {
+	return func(state *terraform.State) error {
+		rs, ok := state.RootModule().Resources[name]
+		if !ok {
+			return fmt.Errorf("data source %s not found in state", name)
+		}
+		usage, usageSet := rs.Primary.Attributes["current_usage"]
+		remaining, remainingSet := rs.Primary.Attributes["remaining_quota"]
+		if !usageSet || usage == "" {
+			if remainingSet && remaining != "" {
+				return fmt.Errorf("%s.remaining_quota = %q while current_usage is null, want null", name, remaining)
+			}
+			return nil
+		}
+		if !remainingSet || remaining == "" {
+			return fmt.Errorf("%s.remaining_quota is not set while current_usage = %q", name, usage)
+		}
+		return nil
+	}
+}
+
+func TestTestCheckQuotaCheckRemainingQuota(t *testing.T) {
+	state := func(attrs map[string]string) *terraform.State {
+		return &terraform.State{
+			Modules: []*terraform.ModuleState{{
+				Path: []string{},
+				Resources: map[string]*terraform.ResourceState{
+					"data.rustfs_quota_check.test": {
+						Primary: &terraform.InstanceState{Attributes: attrs},
+					},
+				},
+			}},
+		}
+	}
+	const name = "data.rustfs_quota_check.test"
+
+	if err := testCheckQuotaCheckRemainingQuota(name)(state(map[string]string{
+		"current_usage":   "1024",
+		"remaining_quota": "1047552",
+	})); err != nil {
+		t.Errorf("reported usage and remaining quota: %v", err)
+	}
+	if err := testCheckQuotaCheckRemainingQuota(name)(state(map[string]string{
+		"allowed":     "true",
+		"quota_limit": "1048576",
+	})); err != nil {
+		t.Errorf("usage unknown with both fields null: %v", err)
+	}
+	if err := testCheckQuotaCheckRemainingQuota(name)(state(map[string]string{
+		"current_usage": "1024",
+	})); err == nil {
+		t.Error("reported usage without remaining_quota must fail")
+	}
+	if err := testCheckQuotaCheckRemainingQuota(name)(state(map[string]string{
+		"remaining_quota": "1047552",
+	})); err == nil {
+		t.Error("remaining_quota without current_usage must fail")
+	}
+	missing := &terraform.State{Modules: []*terraform.ModuleState{{Path: []string{}}}}
+	if err := testCheckQuotaCheckRemainingQuota(name)(missing); err == nil {
+		t.Error("missing data source must fail")
 	}
 }
 
