@@ -151,12 +151,15 @@ type xmlErrorBody struct {
 
 type jsonErrorBody struct {
 	Code    string `json:"code"`
+	Type    string `json:"__type"`
 	Message string `json:"message"`
 }
 
 // parseAPIError turns a non-2xx response into an *APIError. XML parsing wins
 // (RustFS answers S3-style with <Error><Code>..</Code></Error>); JSON is a
-// fallback for admin endpoints that answer with {"code":..,"message":..}.
+// fallback for admin endpoints that answer with {"code":..,"message":..} and
+// for AWS JSON-protocol services such as s3tables that answer with
+// {"__type":"..","message":".."}.
 func parseAPIError(resp *http.Response, body []byte) *APIError {
 	e := &APIError{StatusCode: resp.StatusCode, Raw: string(body)}
 
@@ -167,11 +170,25 @@ func parseAPIError(resp *http.Response, body []byte) *APIError {
 	}
 
 	var je jsonErrorBody
-	if err := json.Unmarshal(body, &je); err == nil && (je.Code != "" || je.Message != "") {
-		e.Code, e.Message = je.Code, je.Message
+	if err := json.Unmarshal(body, &je); err == nil && (je.Code != "" || je.Type != "" || je.Message != "") {
+		code := je.Code
+		if code == "" {
+			code = normalizeJSONErrorType(je.Type)
+		}
+		e.Code, e.Message = code, je.Message
 	}
 
 	return e
+}
+
+// normalizeJSONErrorType strips a namespace prefix from an AWS JSON-protocol
+// "__type" value ("com.amazonaws.s3tables#NotFoundException") so callers can
+// match the structured code without substring checks.
+func normalizeJSONErrorType(value string) string {
+	if index := strings.LastIndexAny(value, "#:"); index >= 0 {
+		return value[index+1:]
+	}
+	return value
 }
 
 // IsUpgradeRequired reports whether err is the server's answer for an admin v4
