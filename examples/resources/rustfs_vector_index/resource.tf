@@ -5,6 +5,8 @@ resource "rustfs_vector_bucket" "example" {
 # Every configurable attribute carries RequiresReplace: CreateIndex takes the
 # whole configuration and changing any attribute creates a new index. RustFS
 # 1.1.0 supports float32 vectors, cosine/euclidean distance and ENHANCED mode.
+# Metadata key and text-search collections are sets: order does not matter and
+# an explicitly empty collection is preserved.
 resource "rustfs_vector_index" "documents" {
   vector_bucket   = rustfs_vector_bucket.example.name
   name            = "documents"

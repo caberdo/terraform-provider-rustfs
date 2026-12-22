@@ -5,6 +5,7 @@ package provider
 
 import (
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/caberdo/terraform-provider-rustfs/pkg/rustfs"
@@ -14,6 +15,14 @@ import (
 // bound the server applies to list prefixes and resource names; anything longer
 // cannot be a valid RustFS region name.
 const maxVectorSigningRegionLength = 63
+
+// Vector bucket and index names are 3 to 63 lowercase letters, digits,
+// hyphens (and periods for indexes), starting and ending with a letter or
+// digit. These patterns validate the documented naming rules at plan time.
+var (
+	vectorBucketNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`)
+	vectorIndexNamePattern  = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+)
 
 // vectorRegionDocumentation is the shared schema-docs note for the S3 Vectors
 // signing region so every resource and data source explains RUSTFS_REGION the
@@ -46,21 +55,30 @@ func vectorServiceRegion() string {
 }
 
 // validVectorSigningRegion reports whether region contains only characters
-// RustFS accepts in a deployment region name. Rejecting invalid values keeps
-// the SigV4 credential scope well formed instead of signing with an arbitrary
+// RustFS accepts in a deployment region name and starts and ends with a
+// lowercase letter or digit. Rejecting invalid values keeps the SigV4
+// credential scope well formed instead of signing with an arbitrary
 // environment value.
 func validVectorSigningRegion(region string) bool {
 	if region == "" || len(region) > maxVectorSigningRegionLength {
 		return false
 	}
+	first, last := region[0], region[len(region)-1]
+	if !isVectorRegionAlnum(first) || !isVectorRegionAlnum(last) {
+		return false
+	}
 	for i := 0; i < len(region); i++ {
 		c := region[i]
-		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
+		if isVectorRegionAlnum(c) || c == '-' {
 			continue
 		}
 		return false
 	}
 	return true
+}
+
+func isVectorRegionAlnum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
 }
 
 // vectorServiceClient builds the signed s3vectors ServiceClient from the

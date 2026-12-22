@@ -6,6 +6,7 @@ package rustfs_test
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -136,17 +137,29 @@ func TestVectorBucketCreateGetDelete(t *testing.T) {
 	}
 }
 
-// lastRequestBody reads a request body the test handler has not consumed yet.
+// lastRequestBody reads a request body the test handler has not consumed yet,
+// including chunked bodies whose ContentLength is -1.
 func lastRequestBody(r *http.Request) string {
 	if r.Body == nil {
 		return ""
 	}
-	buf := make([]byte, r.ContentLength)
-	if len(buf) == 0 {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
 		return ""
 	}
-	n, _ := r.Body.Read(buf)
-	return string(buf[:n])
+	return string(body)
+}
+
+func TestLastRequestBody(t *testing.T) {
+	if got := lastRequestBody(&http.Request{}); got != "" {
+		t.Errorf("lastRequestBody with nil body = %q, want empty", got)
+	}
+	// A chunked request has ContentLength -1; an unset-length body must still
+	// be read to EOF rather than trusting ContentLength.
+	req := &http.Request{Body: io.NopCloser(strings.NewReader(`{"a":1}`)), ContentLength: -1}
+	if got := lastRequestBody(req); got != `{"a":1}` {
+		t.Errorf("lastRequestBody chunked body = %q, want JSON body", got)
+	}
 }
 
 func TestVectorBucketServerErrors(t *testing.T) {
@@ -419,6 +432,23 @@ func TestVectorBucketTagsMethods(t *testing.T) {
 			t.Errorf("%s %s Authorization %q lacks s3vectors scope", request.Method, request.EscapedPath, request.Authorization)
 		}
 	}
+	t.Run("empty tagKeys is rejected without an operation request", func(t *testing.T) {
+		before := len(env.operationRequests())
+		err := service.UntagVectorResource(ctx, arn, nil)
+		if err == nil || !strings.Contains(err.Error(), "at least one tag key") {
+			t.Errorf("UntagVectorResource with no keys = %v, want a clear tagKeys error", err)
+		}
+		if got := len(env.operationRequests()); got != before {
+			t.Errorf("UntagVectorResource with no keys sent %d operation request(s)", got-before)
+		}
+		if err := service.UntagVectorResource(ctx, arn, []string{}); err == nil ||
+			!strings.Contains(err.Error(), "at least one tag key") {
+			t.Errorf("UntagVectorResource with empty keys = %v, want a clear tagKeys error", err)
+		}
+		if got := len(env.operationRequests()); got != before {
+			t.Errorf("UntagVectorResource with empty keys sent %d operation request(s)", got-before)
+		}
+	})
 	if decodeVectorBody(t, requests[1].Body)["tags"].(map[string]any)["team"] != "vectors" {
 		t.Errorf("TagVectorResource body = %s", requests[1].Body)
 	}

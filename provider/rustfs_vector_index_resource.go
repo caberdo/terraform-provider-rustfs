@@ -6,11 +6,12 @@ package provider
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/caberdo/terraform-provider-rustfs/pkg/rustfs"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
-	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -60,8 +61,8 @@ type vectorIndexModel struct {
 }
 
 type vectorIndexMetadataModel struct {
-	NonFilterableMetadataKeys types.List                    `tfsdk:"non_filterable_metadata_keys"`
-	TextSearchConfigurations  []vectorTextSearchConfigModel `tfsdk:"text_search_configurations"`
+	NonFilterableMetadataKeys types.Set `tfsdk:"non_filterable_metadata_keys"`
+	TextSearchConfigurations  types.Set `tfsdk:"text_search_configurations"`
 }
 
 type vectorTextSearchConfigModel struct {
@@ -81,11 +82,13 @@ var vectorTextSearchConfigAttrTypes = map[string]attr.Type{
 	"status":       types.StringType,
 }
 
+var vectorTextSearchConfigObjectType = types.ObjectType{AttrTypes: vectorTextSearchConfigAttrTypes}
+
+var vectorTextSearchConfigSetType = types.SetType{ElemType: vectorTextSearchConfigObjectType}
+
 var vectorIndexMetadataAttrTypes = map[string]attr.Type{
-	"non_filterable_metadata_keys": types.ListType{ElemType: types.StringType},
-	"text_search_configurations": types.ListType{
-		ElemType: types.ObjectType{AttrTypes: vectorTextSearchConfigAttrTypes},
-	},
+	"non_filterable_metadata_keys": types.SetType{ElemType: types.StringType},
+	"text_search_configurations":   vectorTextSearchConfigSetType,
 }
 
 var vectorIndexEncryptionAttrTypes = map[string]attr.Type{
@@ -93,71 +96,146 @@ var vectorIndexEncryptionAttrTypes = map[string]attr.Type{
 	"kms_key_arn": types.StringType,
 }
 
+// vectorTextSearchConfigsFromSet decodes a known text_search_configurations
+// set into its view structs. Null or unknown sets decode to nil.
+func vectorTextSearchConfigsFromSet(ctx context.Context, set types.Set) ([]vectorTextSearchConfigModel, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if set.IsNull() || set.IsUnknown() {
+		return nil, diags
+	}
+	var fields []vectorTextSearchConfigModel
+	diags.Append(set.ElementsAs(ctx, &fields, false)...)
+	if diags.HasError() {
+		return nil, diags
+	}
+	return fields, diags
+}
+
+// vectorTextSearchConfigSetFromSlice encodes view structs as a set. A nil slice
+// becomes null (attribute omitted); a non-nil empty slice becomes a known
+// empty set so an explicit [] round-trips through state.
+func vectorTextSearchConfigSetFromSlice(ctx context.Context, fields []vectorTextSearchConfigModel) (types.Set, diag.Diagnostics) {
+	if fields == nil {
+		return types.SetNull(vectorTextSearchConfigObjectType), nil
+	}
+	if len(fields) == 0 {
+		return types.SetValue(vectorTextSearchConfigObjectType, []attr.Value{})
+	}
+	return types.SetValueFrom(ctx, vectorTextSearchConfigObjectType, fields)
+}
+
+// sanitizeVectorTextSearchConfig resolves unknown nested values so they never
+// reach state: a null or unknown required metadata_key drops the element, and
+// unknown Optional+Computed language/status values become null.
+func sanitizeVectorTextSearchConfig(field vectorTextSearchConfigModel) (vectorTextSearchConfigModel, bool) {
+	if field.MetadataKey.IsNull() || field.MetadataKey.IsUnknown() {
+		return field, false
+	}
+	if field.Language.IsUnknown() {
+		field.Language = types.StringNull()
+	}
+	if field.Status.IsUnknown() {
+		field.Status = types.StringNull()
+	}
+	return field, true
+}
+
+func sanitizeVectorTextSearchConfigs(fields []vectorTextSearchConfigModel) []vectorTextSearchConfigModel {
+	cleaned := make([]vectorTextSearchConfigModel, 0, len(fields))
+	for _, field := range fields {
+		if sanitized, ok := sanitizeVectorTextSearchConfig(field); ok {
+			cleaned = append(cleaned, sanitized)
+		}
+	}
+	return cleaned
+}
+
+// sanitizeVectorIndexStringSet resolves an unknown or null string set to null
+// and drops unknown/null elements from a known set while preserving a known
+// empty set.
+func sanitizeVectorIndexStringSet(set types.Set) types.Set {
+	if set.IsUnknown() || set.IsNull() {
+		return types.SetNull(types.StringType)
+	}
+	elements := set.Elements()
+	cleaned := make([]attr.Value, 0, len(elements))
+	changed := false
+	for _, element := range elements {
+		value, ok := element.(types.String)
+		if !ok || value.IsUnknown() || value.IsNull() {
+			changed = true
+			continue
+		}
+		cleaned = append(cleaned, element)
+	}
+	if !changed {
+		return set
+	}
+	return types.SetValueMust(types.StringType, cleaned)
+}
+
 // vectorIndexMetadataFromObject decodes a known metadata_configuration object
 // into its view struct. A null or unknown object is treated as absent, which
 // is what an omitted Optional+Computed block looks like in a create plan.
-func vectorIndexMetadataFromObject(ctx context.Context, object types.Object) (*vectorIndexMetadataModel, diag.Diagnostics) {
+func vectorIndexMetadataFromObject(_ context.Context, object types.Object) (*vectorIndexMetadataModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	if object.IsNull() || object.IsUnknown() {
 		return nil, diags
 	}
 	attrs := object.Attributes()
-	keys, ok := attrs["non_filterable_metadata_keys"].(types.List)
+	keys, ok := attrs["non_filterable_metadata_keys"].(types.Set)
 	if !ok {
 		diags.AddError(
 			"Unexpected metadata_configuration type",
-			fmt.Sprintf("non_filterable_metadata_keys is %T, want types.List", attrs["non_filterable_metadata_keys"]),
+			fmt.Sprintf("non_filterable_metadata_keys is %T, want types.Set", attrs["non_filterable_metadata_keys"]),
 		)
 		return nil, diags
 	}
-	fieldsAttr, ok := attrs["text_search_configurations"].(types.List)
+	fields, ok := attrs["text_search_configurations"].(types.Set)
 	if !ok {
 		diags.AddError(
 			"Unexpected metadata_configuration type",
-			fmt.Sprintf("text_search_configurations is %T, want types.List", attrs["text_search_configurations"]),
+			fmt.Sprintf("text_search_configurations is %T, want types.Set", attrs["text_search_configurations"]),
 		)
 		return nil, diags
 	}
-	metadata := &vectorIndexMetadataModel{NonFilterableMetadataKeys: keys}
-	if !fieldsAttr.IsNull() && !fieldsAttr.IsUnknown() {
-		var fields []vectorTextSearchConfigModel
-		diags.Append(fieldsAttr.ElementsAs(ctx, &fields, false)...)
-		if diags.HasError() {
-			return nil, diags
-		}
-		metadata.TextSearchConfigurations = fields
-	}
-	return metadata, diags
+	return &vectorIndexMetadataModel{
+		NonFilterableMetadataKeys: keys,
+		TextSearchConfigurations:  fields,
+	}, diags
 }
 
 // vectorIndexMetadataObject encodes a metadata view into its Terraform object.
-// A nil view becomes a null object; unknown fields are resolved to null so no
-// unknown value reaches state.
+// A nil view becomes a null object. Unknown collection values become null;
+// unknown nested fields are sanitized so no unknown value reaches state, while
+// a known empty set is preserved as a known empty set.
 func vectorIndexMetadataObject(ctx context.Context, metadata *vectorIndexMetadataModel) (types.Object, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	if metadata == nil {
 		return types.ObjectNull(vectorIndexMetadataAttrTypes), diags
 	}
-	keys := metadata.NonFilterableMetadataKeys
-	if keys.IsUnknown() {
-		keys = types.ListNull(types.StringType)
-	}
-	fieldsList := types.ListNull(types.ObjectType{AttrTypes: vectorTextSearchConfigAttrTypes})
-	if len(metadata.TextSearchConfigurations) > 0 {
-		var listDiags diag.Diagnostics
-		fieldsList, listDiags = types.ListValueFrom(
-			ctx,
-			types.ObjectType{AttrTypes: vectorTextSearchConfigAttrTypes},
-			metadata.TextSearchConfigurations,
-		)
-		diags.Append(listDiags...)
+	keys := sanitizeVectorIndexStringSet(metadata.NonFilterableMetadataKeys)
+	fields := metadata.TextSearchConfigurations
+	if fields.IsUnknown() {
+		fields = types.SetNull(vectorTextSearchConfigObjectType)
+	} else if fields.IsNull() {
+		fields = types.SetNull(vectorTextSearchConfigObjectType)
+	} else if len(fields.Elements()) > 0 {
+		raw, decodeDiags := vectorTextSearchConfigsFromSet(ctx, fields)
+		diags.Append(decodeDiags...)
 		if diags.HasError() {
 			return types.ObjectNull(vectorIndexMetadataAttrTypes), diags
 		}
+		encoded, encodeDiags := vectorTextSearchConfigSetFromSlice(ctx, sanitizeVectorTextSearchConfigs(raw))
+		diags.Append(encodeDiags...)
+		if diags.HasError() {
+			return types.ObjectNull(vectorIndexMetadataAttrTypes), diags
+		}
+		fields = encoded
 	}
 	object, objectDiags := types.ObjectValue(vectorIndexMetadataAttrTypes, map[string]attr.Value{
 		"non_filterable_metadata_keys": keys,
-		"text_search_configurations":   fieldsList,
+		"text_search_configurations":   fields,
 	})
 	diags.Append(objectDiags...)
 	return object, diags
@@ -217,6 +295,52 @@ func vectorIndexEncryptionObject(encryption *vectorIndexEncryptionModel) (types.
 // on textSearchConfigurations.
 var vectorTextSearchLanguages = []string{"en", "fr", "es", "pt", "it", "de", "nl", "zh", "ja", "ko"}
 
+// uniqueVectorTextSearchKeysValidator enforces that no two entries of the
+// text_search_configurations set share a metadata_key. Set membership alone
+// only deduplicates whole entries, so entries differing by language or status
+// can still repeat the same key.
+type uniqueVectorTextSearchKeysValidator struct{}
+
+var _ validator.Set = uniqueVectorTextSearchKeysValidator{}
+
+func (uniqueVectorTextSearchKeysValidator) Description(_ context.Context) string {
+	return "all metadata_key values must be unique"
+}
+
+func (v uniqueVectorTextSearchKeysValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (uniqueVectorTextSearchKeysValidator) ValidateSet(_ context.Context, req validator.SetRequest, resp *validator.SetResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	seen := make(map[string]struct{}, len(req.ConfigValue.Elements()))
+	for _, element := range req.ConfigValue.Elements() {
+		if element.IsNull() || element.IsUnknown() {
+			continue
+		}
+		object, ok := element.(types.Object)
+		if !ok {
+			continue
+		}
+		key, ok := object.Attributes()["metadata_key"].(types.String)
+		if !ok || key.IsNull() || key.IsUnknown() {
+			continue
+		}
+		value := key.ValueString()
+		if _, duplicate := seen[value]; duplicate {
+			resp.Diagnostics.AddAttributeError(
+				req.Path,
+				"Duplicate text search metadata_key",
+				fmt.Sprintf("metadata_key %q must be unique across text_search_configurations", value),
+			)
+			return
+		}
+		seen[value] = struct{}{}
+	}
+}
+
 func (r *vectorIndexResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
 	resp.TypeName = req.ProviderTypeName + "_vector_index"
 }
@@ -241,6 +365,10 @@ func (r *vectorIndexResource) Schema(_ context.Context, _ resource.SchemaRequest
 				Required: true,
 				Description: "Name of the vector bucket that holds the index. Changing it forces a " +
 					"new index.",
+				Validators: []validator.String{
+					stringvalidator.RegexMatches(vectorBucketNamePattern,
+						"must be 3 to 63 lowercase letters, digits or hyphens, starting and ending with a letter or digit"),
+				},
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
@@ -249,6 +377,10 @@ func (r *vectorIndexResource) Schema(_ context.Context, _ resource.SchemaRequest
 				Required: true,
 				Description: "Name of the index: 3 to 63 lowercase letters, digits, hyphens or periods, " +
 					"starting and ending with a letter or digit. Changing it forces a new index.",
+				Validators: []validator.String{
+					stringvalidator.RegexMatches(vectorIndexNamePattern,
+						"must be 3 to 63 lowercase letters, digits, hyphens or periods, starting and ending with a letter or digit"),
+				},
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
@@ -298,7 +430,8 @@ func (r *vectorIndexResource) Schema(_ context.Context, _ resource.SchemaRequest
 				Computed: true,
 				Description: "Metadata configuration fixed at index creation. RustFS returns this block " +
 					"only when at least one metadata key or text-search field is configured; configured " +
-					"fields are preserved in state if the server omits or normalizes them. This attribute " +
+					"fields are preserved in state if the server omits or normalizes them. Both nested " +
+					"collections use set semantics, so reordering does not force a replacement. This attribute " +
 					"is Optional+Computed: omitting the block from configuration preserves the prior state " +
 					"(or the server-reported block) instead of clearing it, so removal does not plan a " +
 					"replacement. Changing a configured field forces a new index.",
@@ -307,26 +440,34 @@ func (r *vectorIndexResource) Schema(_ context.Context, _ resource.SchemaRequest
 					objectplanmodifier.RequiresReplace(),
 				},
 				Attributes: map[string]schema.Attribute{
-					"non_filterable_metadata_keys": schema.ListAttribute{
+					"non_filterable_metadata_keys": schema.SetAttribute{
 						Optional:    true,
 						ElementType: types.StringType,
 						Description: "Metadata keys that are stored but not filterable (up to 10 unique keys, " +
-							"each 1 to 63 characters).",
-						Validators: []validator.List{
-							listvalidator.SizeAtMost(10),
+							"each 1 to 63 characters). Order is not significant; configured values are " +
+							"preserved in state when the server normalizes or omits them.",
+						Validators: []validator.Set{
+							setvalidator.SizeAtMost(10),
+							setvalidator.ValueStringsAre(stringvalidator.LengthBetween(1, 63)),
 						},
 					},
-					"text_search_configurations": schema.ListNestedAttribute{
-						Optional:    true,
-						Description: "Searchable metadata keys for full-text search (up to 10 fields, unique metadata keys).",
-						Validators: []validator.List{
-							listvalidator.SizeAtMost(10),
+					"text_search_configurations": schema.SetNestedAttribute{
+						Optional: true,
+						Description: "Searchable metadata keys for full-text search (up to 10 fields, unique " +
+							"metadata keys, each 1 to 63 characters). Order is not significant, and an " +
+							"explicitly empty collection is preserved.",
+						Validators: []validator.Set{
+							setvalidator.SizeAtMost(10),
+							uniqueVectorTextSearchKeysValidator{},
 						},
 						NestedObject: schema.NestedAttributeObject{
 							Attributes: map[string]schema.Attribute{
 								"metadata_key": schema.StringAttribute{
 									Required:    true,
 									Description: "Metadata key made searchable (1 to 63 characters).",
+									Validators: []validator.String{
+										stringvalidator.LengthBetween(1, 63),
+									},
 								},
 								"language": schema.StringAttribute{
 									Optional: true,
@@ -456,18 +597,25 @@ func buildCreateVectorIndexInput(ctx context.Context, plan vectorIndexModel) (ru
 				return rustfs.CreateVectorIndexInput{}, fmt.Errorf("read non_filterable_metadata_keys: %v", diags)
 			}
 			if len(keys) > 0 {
+				sort.Strings(keys)
 				config.NonFilterableMetadataKeys = keys
 			}
 		}
-		for _, field := range metadata.TextSearchConfigurations {
-			if field.MetadataKey.IsNull() || field.MetadataKey.IsUnknown() {
-				return rustfs.CreateVectorIndexInput{}, fmt.Errorf("text_search_configurations requires a known metadata_key")
+		if !metadata.TextSearchConfigurations.IsNull() && !metadata.TextSearchConfigurations.IsUnknown() {
+			fields, fieldsDiags := vectorTextSearchConfigsFromSet(ctx, metadata.TextSearchConfigurations)
+			if fieldsDiags.HasError() {
+				return rustfs.CreateVectorIndexInput{}, fmt.Errorf("read text_search_configurations: %v", fieldsDiags)
 			}
-			item := rustfs.VectorTextSearchConfiguration{MetadataKey: field.MetadataKey.ValueString()}
-			if !field.Language.IsNull() && !field.Language.IsUnknown() {
-				item.Language = field.Language.ValueString()
+			for _, field := range fields {
+				if field.MetadataKey.IsNull() || field.MetadataKey.IsUnknown() {
+					return rustfs.CreateVectorIndexInput{}, fmt.Errorf("text_search_configurations requires a known metadata_key")
+				}
+				item := rustfs.VectorTextSearchConfiguration{MetadataKey: field.MetadataKey.ValueString()}
+				if !field.Language.IsNull() && !field.Language.IsUnknown() {
+					item.Language = field.Language.ValueString()
+				}
+				config.TextSearchConfigurations = append(config.TextSearchConfigurations, item)
 			}
-			config.TextSearchConfigurations = append(config.TextSearchConfigurations, item)
 		}
 		input.MetadataConfiguration = config
 	}
@@ -487,25 +635,6 @@ func buildCreateVectorIndexInput(ctx context.Context, plan vectorIndexModel) (ru
 		input.EncryptionConfiguration = config
 	}
 	return input, nil
-}
-
-// sameVectorStringSet reports whether left and right contain the same
-// elements regardless of order (including duplicates, as multisets).
-func sameVectorStringSet(left, right []string) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	counts := make(map[string]int, len(left))
-	for _, value := range left {
-		counts[value]++
-	}
-	for _, value := range right {
-		counts[value]--
-		if counts[value] < 0 {
-			return false
-		}
-	}
-	return true
 }
 
 // mergeVectorTextSearchConfig keeps configured/prior values for fields the
@@ -546,12 +675,7 @@ func vectorIndexMetadataConfigured(metadata *vectorIndexMetadataModel) bool {
 	if !metadata.NonFilterableMetadataKeys.IsUnknown() {
 		return true
 	}
-	for _, field := range metadata.TextSearchConfigurations {
-		if !field.MetadataKey.IsUnknown() {
-			return true
-		}
-	}
-	return false
+	return !metadata.TextSearchConfigurations.IsUnknown() && !metadata.TextSearchConfigurations.IsNull()
 }
 
 // vectorIndexEncryptionConfigured reports whether the encryption block carries
@@ -575,72 +699,81 @@ func applyVectorIndexMetadata(ctx context.Context, model *vectorIndexModel, inco
 	if incoming == nil {
 		// A configured metadata block is immutable and the server may omit it
 		// (for example when normalizing an empty configuration). Keep the
-		// configured block rather than reporting a diff, but drop an unknown
-		// plan placeholder and resolve any unknown field so no unknown value
-		// reaches state.
+		// configured block rather than reporting a diff; vectorIndexMetadataObject
+		// resolves unknown fields and preserves known empty collections.
 		if existing != nil && vectorIndexMetadataConfigured(existing) {
-			result = sanitizeVectorIndexMetadata(existing)
+			result = existing
 		}
 	} else {
 		metadata := &vectorIndexMetadataModel{
-			NonFilterableMetadataKeys: types.ListNull(types.StringType),
+			NonFilterableMetadataKeys: types.SetNull(types.StringType),
+			TextSearchConfigurations:  types.SetNull(vectorTextSearchConfigObjectType),
 		}
 		if existing != nil && !existing.NonFilterableMetadataKeys.IsNull() && !existing.NonFilterableMetadataKeys.IsUnknown() {
+			// Preserve configured keys (including a known empty set) when the
+			// server normalizes, deduplicates, subsets or reorders them.
 			metadata.NonFilterableMetadataKeys = existing.NonFilterableMetadataKeys
-		}
-		if len(incoming.NonFilterableMetadataKeys) > 0 {
-			var existingKeys []string
-			if existing != nil && !existing.NonFilterableMetadataKeys.IsNull() && !existing.NonFilterableMetadataKeys.IsUnknown() {
-				diags.Append(existing.NonFilterableMetadataKeys.ElementsAs(ctx, &existingKeys, false)...)
-				if diags.HasError() {
-					return diags
-				}
+		} else if len(incoming.NonFilterableMetadataKeys) > 0 {
+			keys, keyDiags := types.SetValueFrom(ctx, types.StringType, incoming.NonFilterableMetadataKeys)
+			diags.Append(keyDiags...)
+			if diags.HasError() {
+				return diags
 			}
-			if existing == nil || !sameVectorStringSet(existingKeys, incoming.NonFilterableMetadataKeys) {
-				list, listDiags := types.ListValueFrom(ctx, types.StringType, incoming.NonFilterableMetadataKeys)
-				diags.Append(listDiags...)
-				if listDiags.HasError() {
-					return diags
-				}
-				metadata.NonFilterableMetadataKeys = list
-			}
+			metadata.NonFilterableMetadataKeys = keys
 		}
 
-		incomingByKey := make(map[string]rustfs.VectorTextSearchConfiguration, len(incoming.TextSearchConfigurations))
-		for _, field := range incoming.TextSearchConfigurations {
-			incomingByKey[field.MetadataKey] = field
-		}
-		seen := make(map[string]struct{}, len(incoming.TextSearchConfigurations))
-		if existing != nil {
-			for _, prior := range existing.TextSearchConfigurations {
-				if prior.MetadataKey.IsNull() || prior.MetadataKey.IsUnknown() {
-					continue
-				}
-				key := prior.MetadataKey.ValueString()
-				if field, ok := incomingByKey[key]; ok {
-					metadata.TextSearchConfigurations = append(metadata.TextSearchConfigurations, mergeVectorTextSearchConfig(prior, field))
-					seen[key] = struct{}{}
-					continue
-				}
-				// Preserve a configured field the server omitted.
-				preserved := prior
-				if preserved.Language.IsUnknown() {
-					preserved.Language = types.StringNull()
-				}
-				if preserved.Status.IsUnknown() {
-					preserved.Status = types.StringNull()
-				}
-				metadata.TextSearchConfigurations = append(metadata.TextSearchConfigurations, preserved)
+		existingFieldsKnown := false
+		var existingFields []vectorTextSearchConfigModel
+		if existing != nil && !existing.TextSearchConfigurations.IsNull() && !existing.TextSearchConfigurations.IsUnknown() {
+			existingFieldsKnown = true
+			var fieldsDiags diag.Diagnostics
+			existingFields, fieldsDiags = vectorTextSearchConfigsFromSet(ctx, existing.TextSearchConfigurations)
+			diags.Append(fieldsDiags...)
+			if diags.HasError() {
+				return diags
 			}
 		}
-		for _, field := range incoming.TextSearchConfigurations {
-			if _, ok := seen[field.MetadataKey]; ok {
-				continue
+		if len(incoming.TextSearchConfigurations) > 0 {
+			incomingByKey := make(map[string]rustfs.VectorTextSearchConfiguration, len(incoming.TextSearchConfigurations))
+			for _, field := range incoming.TextSearchConfigurations {
+				incomingByKey[field.MetadataKey] = field
 			}
-			metadata.TextSearchConfigurations = append(
-				metadata.TextSearchConfigurations,
-				mergeVectorTextSearchConfig(vectorTextSearchConfigModel{}, field),
-			)
+			seen := make(map[string]struct{}, len(incoming.TextSearchConfigurations))
+			merged := make([]vectorTextSearchConfigModel, 0, len(existingFields)+len(incoming.TextSearchConfigurations))
+			if existingFieldsKnown {
+				for _, prior := range existingFields {
+					if prior.MetadataKey.IsNull() || prior.MetadataKey.IsUnknown() {
+						continue
+					}
+					key := prior.MetadataKey.ValueString()
+					if field, ok := incomingByKey[key]; ok {
+						merged = append(merged, mergeVectorTextSearchConfig(prior, field))
+						seen[key] = struct{}{}
+						continue
+					}
+					// Preserve a configured field the server omitted.
+					if preserved, ok := sanitizeVectorTextSearchConfig(prior); ok {
+						merged = append(merged, preserved)
+					}
+				}
+			}
+			for _, field := range incoming.TextSearchConfigurations {
+				if _, ok := seen[field.MetadataKey]; ok {
+					continue
+				}
+				seen[field.MetadataKey] = struct{}{}
+				merged = append(merged, mergeVectorTextSearchConfig(vectorTextSearchConfigModel{}, field))
+			}
+			fieldsSet, mergeDiags := vectorTextSearchConfigSetFromSlice(ctx, merged)
+			diags.Append(mergeDiags...)
+			if diags.HasError() {
+				return diags
+			}
+			metadata.TextSearchConfigurations = fieldsSet
+		} else if existingFieldsKnown {
+			// Keep a configured set, including an explicitly empty one, when the
+			// server returns no text-search fields.
+			metadata.TextSearchConfigurations = existing.TextSearchConfigurations
 		}
 		result = metadata
 	}
@@ -652,36 +785,6 @@ func applyVectorIndexMetadata(ctx context.Context, model *vectorIndexModel, inco
 	}
 	model.MetadataConfiguration = object
 	return diags
-}
-
-// sanitizeVectorIndexMetadata resolves unknown Optional+Computed values to
-// null while leaving known configured fields intact.
-func sanitizeVectorIndexMetadata(metadata *vectorIndexMetadataModel) *vectorIndexMetadataModel {
-	if metadata == nil {
-		return nil
-	}
-	cleaned := &vectorIndexMetadataModel{
-		NonFilterableMetadataKeys: metadata.NonFilterableMetadataKeys,
-	}
-	if cleaned.NonFilterableMetadataKeys.IsUnknown() || cleaned.NonFilterableMetadataKeys.IsNull() {
-		cleaned.NonFilterableMetadataKeys = types.ListNull(types.StringType)
-	}
-	for _, field := range metadata.TextSearchConfigurations {
-		if field.MetadataKey.IsNull() || field.MetadataKey.IsUnknown() {
-			continue
-		}
-		if field.Language.IsUnknown() {
-			field.Language = types.StringNull()
-		}
-		if field.Status.IsUnknown() {
-			field.Status = types.StringNull()
-		}
-		cleaned.TextSearchConfigurations = append(cleaned.TextSearchConfigurations, field)
-	}
-	if len(cleaned.TextSearchConfigurations) == 0 {
-		cleaned.TextSearchConfigurations = nil
-	}
-	return cleaned
 }
 
 func applyVectorIndexEncryption(model *vectorIndexModel, incoming *rustfs.VectorIndexEncryptionConfiguration) diag.Diagnostics {

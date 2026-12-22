@@ -6,6 +6,7 @@ description: |-
   S3 Vectors calls are signed with the s3vectors service in the deployment region. The region comes from RUSTFS_REGION (default us-east-1); when RUSTFS_REGION is a comma-separated list, the first entry is used, and invalid values fall back to us-east-1. The signing region must match the region the RustFS server is configured with, or the s3vectors gateway rejects the request. The admin client's historical us-east-01 scope is never reused.
   Creating or reading a vector bucket needs RustFS 1.1.0 or later; an older server fails with a version-aware diagnostic before any request is sent.
   Destroying this resource deletes the vector bucket. RustFS refuses the delete with 409 ConflictException while indexes or vectors are still awaiting maintenance retirement; the provider surfaces that response and does not retry it.
+  Import accepts the vector bucket name or its ARN (arn:aws:s3vectors:<region>::bucket/<name>). The server-reported bucket name becomes both name and id.
 ---
 
 # rustfs_vector_bucket Resource
@@ -17,6 +18,8 @@ S3 Vectors calls are signed with the `s3vectors` service in the deployment regio
 Creating or reading a vector bucket needs RustFS 1.1.0 or later; an older server fails with a version-aware diagnostic before any request is sent.
 
 Destroying this resource deletes the vector bucket. RustFS refuses the delete with `409 ConflictException` while indexes or vectors are still awaiting maintenance retirement; the provider surfaces that response and does not retry it.
+
+Import accepts the vector bucket name or its ARN (`arn:aws:s3vectors:<region>::bucket/<name>`). The server-reported bucket name becomes both `name` and `id`.
 
 ## Example Usage
 

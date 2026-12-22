@@ -261,10 +261,14 @@ func (c ServiceClient) TagVectorResource(ctx context.Context, resourceARN string
 
 // UntagVectorResource removes tags from a resource (DELETE
 // /tags/{resourceArn}?tagKeys=...). The S3 Vectors API takes the keys as
-// repeated query parameters and rejects an empty key list or a request body.
+// repeated query parameters and rejects an empty key list or a request body,
+// so an empty tagKeys slice is refused before building the request.
 func (c ServiceClient) UntagVectorResource(ctx context.Context, resourceARN string, tagKeys []string) error {
 	if err := c.checkVectorServiceFeature(ctx, FeatureS3Vectors); err != nil {
 		return err
+	}
+	if len(tagKeys) == 0 {
+		return errors.New("UntagVectorResource requires at least one tag key")
 	}
 
 	query := url.Values{"tagKeys": tagKeys}

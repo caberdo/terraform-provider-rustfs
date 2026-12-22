@@ -8,11 +8,13 @@ import (
 	"fmt"
 
 	"github.com/caberdo/terraform-provider-rustfs/pkg/rustfs"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 )
@@ -51,12 +53,18 @@ func (r *vectorBucketResource) Schema(_ context.Context, _ resource.SchemaReques
 			"an older server fails with a version-aware diagnostic before any request is sent.\n\n" +
 			"Destroying this resource deletes the vector bucket. RustFS refuses the delete with " +
 			"`409 ConflictException` while indexes or vectors are still awaiting maintenance " +
-			"retirement; the provider surfaces that response and does not retry it.",
+			"retirement; the provider surfaces that response and does not retry it.\n\n" +
+			"Import accepts the vector bucket name or its ARN (`arn:aws:s3vectors:<region>::bucket/<name>`). " +
+			"The server-reported bucket name becomes both `name` and `id`.",
 		Attributes: map[string]schema.Attribute{
 			"name": schema.StringAttribute{
 				Required: true,
 				Description: "Name of the vector bucket: 3 to 63 lowercase letters, digits or hyphens, " +
 					"starting and ending with a letter or digit. Changing it forces a new bucket.",
+				Validators: []validator.String{
+					stringvalidator.RegexMatches(vectorBucketNamePattern,
+						"must be 3 to 63 lowercase letters, digits or hyphens, starting and ending with a letter or digit"),
+				},
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
@@ -132,8 +140,8 @@ func (r *vectorBucketResource) Create(ctx context.Context, req resource.CreateRe
 		return
 	}
 
-	plan.Name = types.StringValue(name)
-	plan.Id = types.StringValue(name)
+	plan.Name = types.StringValue(bucket.Name)
+	plan.Id = types.StringValue(bucket.Name)
 	plan.ARN = types.StringValue(bucket.ARN)
 	plan.CreatedAt = types.StringValue(bucket.CreatedAt())
 	tflog.Trace(ctx, "created a vector bucket resource", map[string]any{"name": name})
@@ -162,8 +170,10 @@ func (r *vectorBucketResource) Read(ctx context.Context, req resource.ReadReques
 		return
 	}
 
-	state.Name = types.StringValue(name)
-	state.Id = types.StringValue(name)
+	// GetVectorBucket accepts a name or an ARN; the server-reported name is
+	// authoritative, so an ARN import canonicalizes name and id to it.
+	state.Name = types.StringValue(bucket.Name)
+	state.Id = types.StringValue(bucket.Name)
 	state.ARN = types.StringValue(bucket.ARN)
 	state.CreatedAt = types.StringValue(bucket.CreatedAt())
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)

@@ -61,6 +61,9 @@ func TestVectorBucketResourceSchema(t *testing.T) {
 	if !hasRequiresReplace(name.PlanModifiers) {
 		t.Error("name must carry RequiresReplace")
 	}
+	if len(name.Validators) == 0 {
+		t.Error("name must carry a name validator")
+	}
 	for _, computed := range []string{"id", "arn", "created_at"} {
 		attr, ok := attrs[computed].(schema.StringAttribute)
 		if !ok || !attr.Computed {
@@ -223,6 +226,23 @@ func TestVectorBucketResourceLifecyclePaths(t *testing.T) {
 
 		requireNoDiagnostics(t, resp.Diagnostics)
 		assertStateRemoved(t, resp.State)
+	})
+
+	t.Run("read: ARN selector canonicalizes name and id from the server", func(t *testing.T) {
+		const bucketARN = "arn:aws:s3vectors:us-east-1::bucket/vectors-a"
+		client, _ := routedClient(t, vectorRoutes(vectorRoute(http.MethodPost, "/GetVectorBucket",
+			http.StatusOK, testVectorBucketCreatedJSON))...)
+		h := newCRUDHarness(t, NewVectorBucketResource(), client)
+		state := vectorBucketStateModel()
+		state.Name = types.StringValue(bucketARN)
+		state.Id = types.StringValue(bucketARN)
+
+		resp := h.read(state)
+
+		requireNoDiagnostics(t, resp.Diagnostics)
+		assertStateString(t, resp.State, path.Root("name"), vectorBucketName)
+		assertStateString(t, resp.State, path.Root("id"), vectorBucketName)
+		assertStateString(t, resp.State, path.Root("arn"), bucketARN)
 	})
 
 	t.Run("delete: deleted bucket is a no-op", func(t *testing.T) {

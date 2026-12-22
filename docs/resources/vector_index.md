@@ -34,6 +34,8 @@ resource "rustfs_vector_bucket" "example" {
 # Every configurable attribute carries RequiresReplace: CreateIndex takes the
 # whole configuration and changing any attribute creates a new index. RustFS
 # 1.1.0 supports float32 vectors, cosine/euclidean distance and ENHANCED mode.
+# Metadata key and text-search collections are sets: order does not matter and
+# an explicitly empty collection is preserved.
 resource "rustfs_vector_index" "documents" {
   vector_bucket   = rustfs_vector_bucket.example.name
   name            = "documents"
@@ -69,7 +71,7 @@ output "documents_index_arn" {
 
 - `data_type` (String) Vector data type. RustFS 1.1.0 models only `float32`, which is the default and is reported back by the server. Changing it forces a new index.
 - `encryption_configuration` (Attributes) Server-side encryption of the index. When omitted at creation the index inherits the vector bucket encryption and the server reports the effective configuration; unencrypted indexes omit it. Configured values are preserved in state if the server omits the block or fields. This attribute is Optional+Computed: removing the block from configuration preserves the prior state (or the server-reported effective configuration) instead of clearing it; changing a configured value forces a new index. (see [below for nested schema](#nestedatt--encryption_configuration))
-- `metadata_configuration` (Attributes) Metadata configuration fixed at index creation. RustFS returns this block only when at least one metadata key or text-search field is configured; configured fields are preserved in state if the server omits or normalizes them. This attribute is Optional+Computed: omitting the block from configuration preserves the prior state (or the server-reported block) instead of clearing it, so removal does not plan a replacement. Changing a configured field forces a new index. (see [below for nested schema](#nestedatt--metadata_configuration))
+- `metadata_configuration` (Attributes) Metadata configuration fixed at index creation. RustFS returns this block only when at least one metadata key or text-search field is configured; configured fields are preserved in state if the server omits or normalizes them. Both nested collections use set semantics, so reordering does not force a replacement. This attribute is Optional+Computed: omitting the block from configuration preserves the prior state (or the server-reported block) instead of clearing it, so removal does not plan a replacement. Changing a configured field forces a new index. (see [below for nested schema](#nestedatt--metadata_configuration))
 
 ### Read-Only
 
@@ -92,8 +94,8 @@ Optional:
 
 Optional:
 
-- `non_filterable_metadata_keys` (List of String) Metadata keys that are stored but not filterable (up to 10 unique keys, each 1 to 63 characters).
-- `text_search_configurations` (Attributes List) Searchable metadata keys for full-text search (up to 10 fields, unique metadata keys). (see [below for nested schema](#nestedatt--metadata_configuration--text_search_configurations))
+- `non_filterable_metadata_keys` (Set of String) Metadata keys that are stored but not filterable (up to 10 unique keys, each 1 to 63 characters). Order is not significant; configured values are preserved in state when the server normalizes or omits them.
+- `text_search_configurations` (Attributes Set) Searchable metadata keys for full-text search (up to 10 fields, unique metadata keys, each 1 to 63 characters). Order is not significant, and an explicitly empty collection is preserved. (see [below for nested schema](#nestedatt--metadata_configuration--text_search_configurations))
 
 <a id="nestedatt--metadata_configuration--text_search_configurations"></a>
 ### Nested Schema for `metadata_configuration.text_search_configurations`

@@ -113,22 +113,45 @@ func requireVectorIndexEncryptionObject(t *testing.T, encryption *vectorIndexEnc
 // unknown Optional+Computed fields.
 func rawVectorIndexMetadataObject(t *testing.T, metadata *vectorIndexMetadataModel) types.Object {
 	t.Helper()
-	fieldsList := types.ListNull(types.ObjectType{AttrTypes: vectorTextSearchConfigAttrTypes})
-	if len(metadata.TextSearchConfigurations) > 0 {
-		var diags diag.Diagnostics
-		fieldsList, diags = types.ListValueFrom(
-			context.Background(),
-			types.ObjectType{AttrTypes: vectorTextSearchConfigAttrTypes},
-			metadata.TextSearchConfigurations,
-		)
-		requireNoDiagnostics(t, diags)
+	keys := metadata.NonFilterableMetadataKeys
+	if keys.IsNull() {
+		keys = types.SetNull(types.StringType)
+	}
+	fields := metadata.TextSearchConfigurations
+	if fields.IsNull() {
+		fields = types.SetNull(vectorTextSearchConfigObjectType)
 	}
 	object, diags := types.ObjectValue(vectorIndexMetadataAttrTypes, map[string]attr.Value{
-		"non_filterable_metadata_keys": metadata.NonFilterableMetadataKeys,
-		"text_search_configurations":   fieldsList,
+		"non_filterable_metadata_keys": keys,
+		"text_search_configurations":   fields,
 	})
 	requireNoDiagnostics(t, diags)
 	return object
+}
+
+func requireVectorTextSearchConfigSet(t *testing.T, fields []vectorTextSearchConfigModel) types.Set {
+	t.Helper()
+	set, diags := vectorTextSearchConfigSetFromSlice(context.Background(), fields)
+	requireNoDiagnostics(t, diags)
+	return set
+}
+
+func requireVectorTextSearchConfigFields(t *testing.T, set types.Set) []vectorTextSearchConfigModel {
+	t.Helper()
+	fields, diags := vectorTextSearchConfigsFromSet(context.Background(), set)
+	requireNoDiagnostics(t, diags)
+	return fields
+}
+
+func requireVectorTextSearchFieldByKey(t *testing.T, fields []vectorTextSearchConfigModel, key string) vectorTextSearchConfigModel {
+	t.Helper()
+	for _, field := range fields {
+		if !field.MetadataKey.IsNull() && !field.MetadataKey.IsUnknown() && field.MetadataKey.ValueString() == key {
+			return field
+		}
+	}
+	t.Fatalf("metadata_key %q not found in %+v", key, fields)
+	return vectorTextSearchConfigModel{}
 }
 
 func rawVectorIndexEncryptionObject(t *testing.T, encryption *vectorIndexEncryptionModel) types.Object {
@@ -177,8 +200,8 @@ func TestVectorIndexResourceSchema(t *testing.T) {
 
 	for _, name := range []string{"vector_bucket", "name", "distance_metric"} {
 		attr, ok := attrs[name].(schema.StringAttribute)
-		if !ok || !attr.Required || !hasRequiresReplace(attr.PlanModifiers) {
-			t.Errorf("%s must be a required string with RequiresReplace", name)
+		if !ok || !attr.Required || !hasRequiresReplace(attr.PlanModifiers) || len(attr.Validators) == 0 {
+			t.Errorf("%s must be a required validated string with RequiresReplace", name)
 		}
 	}
 	distance, _ := attrs["distance_metric"].(schema.StringAttribute)
@@ -238,13 +261,17 @@ func TestVectorIndexResourceSchema(t *testing.T) {
 	if !hasObjectPlanModifier(metadata.PlanModifiers, objectplanmodifier.UseStateForUnknown()) {
 		t.Error("metadata_configuration must carry UseStateForUnknown")
 	}
-	metadataKeys, ok := metadata.Attributes["non_filterable_metadata_keys"].(schema.ListAttribute)
+	metadataKeys, ok := metadata.Attributes["non_filterable_metadata_keys"].(schema.SetAttribute)
 	if !ok || !metadataKeys.Optional || len(metadataKeys.Validators) == 0 {
-		t.Error("non_filterable_metadata_keys must be an optional validated list")
+		t.Error("non_filterable_metadata_keys must be an optional validated set")
 	}
-	textConfigs, ok := metadata.Attributes["text_search_configurations"].(schema.ListNestedAttribute)
+	textConfigs, ok := metadata.Attributes["text_search_configurations"].(schema.SetNestedAttribute)
 	if !ok || !textConfigs.Optional || len(textConfigs.Validators) == 0 {
-		t.Fatal("text_search_configurations must be an optional validated ListNestedAttribute")
+		t.Fatal("text_search_configurations must be an optional validated SetNestedAttribute")
+	}
+	metadataKey, ok := textConfigs.NestedObject.Attributes["metadata_key"].(schema.StringAttribute)
+	if !ok || !metadataKey.Required || len(metadataKey.Validators) == 0 {
+		t.Error("metadata_key must be a required validated string")
 	}
 	language, ok := textConfigs.NestedObject.Attributes["language"].(schema.StringAttribute)
 	if !ok || !language.Optional || !language.Computed {
@@ -279,6 +306,170 @@ func TestVectorIndexResourceSchema(t *testing.T) {
 	}
 }
 
+func TestVectorIndexMetadataValidators(t *testing.T) {
+	t.Parallel()
+
+	r := NewVectorIndexResource()
+	schemaResp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, schemaResp)
+	if schemaResp.Diagnostics.HasError() {
+		t.Fatalf("schema diagnostics: %v", schemaResp.Diagnostics)
+	}
+	metadata, ok := schemaResp.Schema.GetAttributes()["metadata_configuration"].(schema.SingleNestedAttribute)
+	if !ok {
+		t.Fatal("metadata_configuration must be a SingleNestedAttribute")
+	}
+	keysAttr, ok := metadata.Attributes["non_filterable_metadata_keys"].(schema.SetAttribute)
+	if !ok {
+		t.Fatal("non_filterable_metadata_keys must be a SetAttribute")
+	}
+	textAttr, ok := metadata.Attributes["text_search_configurations"].(schema.SetNestedAttribute)
+	if !ok {
+		t.Fatal("text_search_configurations must be a SetNestedAttribute")
+	}
+	metadataKeyAttr, ok := textAttr.NestedObject.Attributes["metadata_key"].(schema.StringAttribute)
+	if !ok {
+		t.Fatal("metadata_key must be a StringAttribute")
+	}
+
+	validateSet := func(validators []validator.Set, value types.Set) diag.Diagnostics {
+		var diags diag.Diagnostics
+		for _, v := range validators {
+			resp := &validator.SetResponse{}
+			v.ValidateSet(context.Background(), validator.SetRequest{
+				Path:        path.Root("metadata_configuration"),
+				ConfigValue: value,
+			}, resp)
+			diags.Append(resp.Diagnostics...)
+		}
+		return diags
+	}
+	validateString := func(validators []validator.String, value types.String) diag.Diagnostics {
+		var diags diag.Diagnostics
+		for _, v := range validators {
+			resp := &validator.StringResponse{}
+			v.ValidateString(context.Background(), validator.StringRequest{
+				Path:        path.Root("metadata_key"),
+				ConfigValue: value,
+			}, resp)
+			diags.Append(resp.Diagnostics...)
+		}
+		return diags
+	}
+	setOfKeys := func(keys ...string) types.Set {
+		elements := make([]attr.Value, len(keys))
+		for i, key := range keys {
+			elements[i] = types.StringValue(key)
+		}
+		return types.SetValueMust(types.StringType, elements)
+	}
+	textConfig := func(key string, language types.String) attr.Value {
+		return types.ObjectValueMust(vectorTextSearchConfigAttrTypes, map[string]attr.Value{
+			"metadata_key": types.StringValue(key),
+			"language":     language,
+			"status":       types.StringNull(),
+		})
+	}
+
+	nonFilterableCases := []struct {
+		name    string
+		value   types.Set
+		wantErr bool
+	}{
+		{name: "one key", value: setOfKeys("a")},
+		{name: "63 character key", value: setOfKeys(strings.Repeat("k", 63))},
+		{name: "10 keys", value: setOfKeys("a", "b", "c", "d", "e", "f", "g", "h", "i", "j")},
+		{name: "empty key", value: setOfKeys(""), wantErr: true},
+		{name: "key over 63 characters", value: setOfKeys(strings.Repeat("k", 64)), wantErr: true},
+		{
+			name:    "more than 10 keys",
+			value:   setOfKeys("a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"),
+			wantErr: true,
+		},
+		{name: "null set", value: types.SetNull(types.StringType)},
+		{name: "unknown set", value: types.SetUnknown(types.StringType)},
+	}
+	for _, tc := range nonFilterableCases {
+		t.Run("non_filterable_metadata_keys/"+tc.name, func(t *testing.T) {
+			diags := validateSet(keysAttr.Validators, tc.value)
+			if got := diags.HasError(); got != tc.wantErr {
+				t.Errorf("HasError() = %v, want %v; diags = %v", got, tc.wantErr, diags)
+			}
+		})
+	}
+
+	eleven := make([]attr.Value, 11)
+	for i := range eleven {
+		eleven[i] = textConfig(fmt.Sprintf("key-%d", i), types.StringNull())
+	}
+	textCases := []struct {
+		name        string
+		value       types.Set
+		wantErr     bool
+		wantSummary string
+	}{
+		{
+			name: "unique keys with different languages",
+			value: types.SetValueMust(vectorTextSearchConfigObjectType, []attr.Value{
+				textConfig("body", types.StringValue("en")),
+				textConfig("title", types.StringValue("fr")),
+			}),
+		},
+		{
+			name:    "more than 10 configurations",
+			value:   types.SetValueMust(vectorTextSearchConfigObjectType, eleven),
+			wantErr: true,
+		},
+		{
+			name: "duplicate metadata_key across entries",
+			value: types.SetValueMust(vectorTextSearchConfigObjectType, []attr.Value{
+				textConfig("body", types.StringValue("en")),
+				textConfig("body", types.StringValue("fr")),
+			}),
+			wantErr:     true,
+			wantSummary: "Duplicate text search metadata_key",
+		},
+		{name: "null set", value: types.SetNull(vectorTextSearchConfigObjectType)},
+		{name: "unknown set", value: types.SetUnknown(vectorTextSearchConfigObjectType)},
+		{
+			name: "null element is skipped",
+			value: types.SetValueMust(vectorTextSearchConfigObjectType, []attr.Value{
+				types.ObjectNull(vectorTextSearchConfigAttrTypes),
+			}),
+		},
+	}
+	for _, tc := range textCases {
+		t.Run("text_search_configurations/"+tc.name, func(t *testing.T) {
+			diags := validateSet(textAttr.Validators, tc.value)
+			if got := diags.HasError(); got != tc.wantErr {
+				t.Fatalf("HasError() = %v, want %v; diags = %v", got, tc.wantErr, diags)
+			}
+			if tc.wantSummary != "" && diags[0].Summary() != tc.wantSummary {
+				t.Errorf("summary = %q, want %q", diags[0].Summary(), tc.wantSummary)
+			}
+		})
+	}
+
+	stringCases := []struct {
+		name    string
+		value   types.String
+		wantErr bool
+	}{
+		{name: "one character", value: types.StringValue("a")},
+		{name: "63 characters", value: types.StringValue(strings.Repeat("k", 63))},
+		{name: "empty", value: types.StringValue(""), wantErr: true},
+		{name: "64 characters", value: types.StringValue(strings.Repeat("k", 64)), wantErr: true},
+	}
+	for _, tc := range stringCases {
+		t.Run("metadata_key/"+tc.name, func(t *testing.T) {
+			diags := validateString(metadataKeyAttr.Validators, tc.value)
+			if got := diags.HasError(); got != tc.wantErr {
+				t.Errorf("HasError() = %v, want %v; diags = %v", got, tc.wantErr, diags)
+			}
+		})
+	}
+}
+
 func TestVectorIndexResourceMetadata(t *testing.T) {
 	resp := &resource.MetadataResponse{}
 	NewVectorIndexResource().Metadata(context.Background(), resource.MetadataRequest{ProviderTypeName: "rustfs"}, resp)
@@ -305,17 +496,16 @@ func TestBuildCreateVectorIndexInput(t *testing.T) {
 	})
 
 	t.Run("metadata and encryption are translated", func(t *testing.T) {
-		keys, diags := types.ListValueFrom(ctx, types.StringType, []string{"private"})
-		requireNoDiagnostics(t, diags)
+		keys := stringSetFromSlice([]string{"private"})
 		model := vectorIndexCreatePlan()
 		model.DataType = types.StringValue("float32")
 		model.MetadataConfiguration = requireVectorIndexMetadataObject(t, &vectorIndexMetadataModel{
 			NonFilterableMetadataKeys: keys,
-			TextSearchConfigurations: []vectorTextSearchConfigModel{{
+			TextSearchConfigurations: requireVectorTextSearchConfigSet(t, []vectorTextSearchConfigModel{{
 				MetadataKey: types.StringValue("body"),
 				Language:    types.StringValue("en"),
 				Status:      types.StringValue("ACTIVE"), // server-assigned, must be dropped
-			}},
+			}}),
 		})
 		model.EncryptionConfiguration = requireVectorIndexEncryptionObject(t, &vectorIndexEncryptionModel{
 			SSEType:   types.StringValue("aws:kms"),
@@ -341,15 +531,30 @@ func TestBuildCreateVectorIndexInput(t *testing.T) {
 		}
 	})
 
+	t.Run("metadata keys are sorted for deterministic request payloads", func(t *testing.T) {
+		model := vectorIndexCreatePlan()
+		model.MetadataConfiguration = requireVectorIndexMetadataObject(t, &vectorIndexMetadataModel{
+			NonFilterableMetadataKeys: stringSetFromSlice([]string{"zebra", "alpha"}),
+			TextSearchConfigurations:  types.SetNull(vectorTextSearchConfigObjectType),
+		})
+		input, err := buildCreateVectorIndexInput(ctx, *model)
+		if err != nil {
+			t.Fatalf("buildCreateVectorIndexInput: %v", err)
+		}
+		if got := input.MetadataConfiguration.NonFilterableMetadataKeys; len(got) != 2 || got[0] != "alpha" || got[1] != "zebra" {
+			t.Errorf("non_filterable_metadata_keys = %v, want sorted [alpha zebra]", got)
+		}
+	})
+
 	t.Run("null optional fields are skipped", func(t *testing.T) {
 		model := vectorIndexCreatePlan()
 		model.DataType = types.StringNull()
 		model.MetadataConfiguration = requireVectorIndexMetadataObject(t, &vectorIndexMetadataModel{
-			NonFilterableMetadataKeys: types.ListNull(types.StringType),
-			TextSearchConfigurations: []vectorTextSearchConfigModel{{
+			NonFilterableMetadataKeys: types.SetNull(types.StringType),
+			TextSearchConfigurations: requireVectorTextSearchConfigSet(t, []vectorTextSearchConfigModel{{
 				MetadataKey: types.StringValue("body"),
 				Language:    types.StringNull(),
-			}},
+			}}),
 		})
 		model.EncryptionConfiguration = requireVectorIndexEncryptionObject(t, &vectorIndexEncryptionModel{
 			SSEType:   types.StringNull(),
@@ -372,15 +577,31 @@ func TestBuildCreateVectorIndexInput(t *testing.T) {
 
 	t.Run("unknown metadata_key is rejected", func(t *testing.T) {
 		model := vectorIndexCreatePlan()
-		model.MetadataConfiguration = requireVectorIndexMetadataObject(t, &vectorIndexMetadataModel{
-			NonFilterableMetadataKeys: types.ListNull(types.StringType),
-			TextSearchConfigurations: []vectorTextSearchConfigModel{{
+		model.MetadataConfiguration = rawVectorIndexMetadataObject(t, &vectorIndexMetadataModel{
+			NonFilterableMetadataKeys: types.SetNull(types.StringType),
+			TextSearchConfigurations: requireVectorTextSearchConfigSet(t, []vectorTextSearchConfigModel{{
 				MetadataKey: types.StringUnknown(),
-			}},
+			}}),
 		})
 		if _, err := buildCreateVectorIndexInput(ctx, *model); err == nil ||
 			!strings.Contains(err.Error(), "known metadata_key") {
 			t.Errorf("expected unknown metadata_key error, got %v", err)
+		}
+	})
+
+	t.Run("known empty collections are accepted and omitted from the request lists", func(t *testing.T) {
+		model := vectorIndexCreatePlan()
+		model.MetadataConfiguration = requireVectorIndexMetadataObject(t, &vectorIndexMetadataModel{
+			NonFilterableMetadataKeys: types.SetValueMust(types.StringType, []attr.Value{}),
+			TextSearchConfigurations:  types.SetValueMust(vectorTextSearchConfigObjectType, []attr.Value{}),
+		})
+		input, err := buildCreateVectorIndexInput(ctx, *model)
+		if err != nil {
+			t.Fatalf("buildCreateVectorIndexInput: %v", err)
+		}
+		if input.MetadataConfiguration == nil || input.MetadataConfiguration.NonFilterableMetadataKeys != nil ||
+			input.MetadataConfiguration.TextSearchConfigurations != nil {
+			t.Errorf("empty collections should produce nil request slices, got %+v", input.MetadataConfiguration)
 		}
 	})
 }
@@ -421,12 +642,17 @@ func TestApplyVectorIndex(t *testing.T) {
 			t.Errorf("model created/id = %q / %q", model.CreationTime.ValueString(), model.Id.ValueString())
 		}
 		metadata := requireVectorIndexMetadataView(t, model.MetadataConfiguration)
-		if metadata == nil || metadata.TextSearchConfigurations[0].Status.ValueString() != "BUILDING" {
-			t.Errorf("metadata = %+v", metadata)
+		if metadata == nil {
+			t.Fatal("metadata = nil")
 		}
-		if !metadata.TextSearchConfigurations[1].Language.IsNull() ||
-			!metadata.TextSearchConfigurations[1].Status.IsNull() {
-			t.Errorf("unset language/status should be null: %+v", metadata.TextSearchConfigurations[1])
+		fields := requireVectorTextSearchConfigFields(t, metadata.TextSearchConfigurations)
+		body := requireVectorTextSearchFieldByKey(t, fields, "body")
+		title := requireVectorTextSearchFieldByKey(t, fields, "title")
+		if body.Status.ValueString() != "BUILDING" || body.Language.ValueString() != "fr" {
+			t.Errorf("body = %+v, want server language/status", body)
+		}
+		if !title.Language.IsNull() || !title.Status.IsNull() {
+			t.Errorf("unset language/status should be null: %+v", title)
 		}
 		encryption := requireVectorIndexEncryptionView(t, model.EncryptionConfiguration)
 		if encryption == nil || encryption.KMSKeyARN.ValueString() == "" {
@@ -480,16 +706,15 @@ func TestApplyVectorIndex(t *testing.T) {
 	})
 
 	t.Run("preserves configured metadata when server omits the block", func(t *testing.T) {
-		keys, listDiags := types.ListValueFrom(ctx, types.StringType, []string{"private"})
-		requireNoDiagnostics(t, listDiags)
+		keys := stringSetFromSlice([]string{"private"})
 		model := vectorIndexStateModel()
 		model.MetadataConfiguration = requireVectorIndexMetadataObject(t, &vectorIndexMetadataModel{
 			NonFilterableMetadataKeys: keys,
-			TextSearchConfigurations: []vectorTextSearchConfigModel{{
+			TextSearchConfigurations: requireVectorTextSearchConfigSet(t, []vectorTextSearchConfigModel{{
 				MetadataKey: types.StringValue("body"),
 				Language:    types.StringValue("en"),
 				Status:      types.StringNull(),
-			}},
+			}}),
 		})
 		index := rustfs.VectorIndex{
 			VectorBucketName: "vectors-a",
@@ -504,21 +729,21 @@ func TestApplyVectorIndex(t *testing.T) {
 		if metadata == nil {
 			t.Fatal("configured metadata_configuration must be preserved when server omits it")
 		}
-		if metadata.TextSearchConfigurations[0].Language.ValueString() != "en" {
-			t.Errorf("configured language lost: %+v", metadata.TextSearchConfigurations[0])
+		field := requireVectorTextSearchFieldByKey(t, requireVectorTextSearchConfigFields(t, metadata.TextSearchConfigurations), "body")
+		if field.Language.ValueString() != "en" {
+			t.Errorf("configured language lost: %+v", field)
 		}
 	})
 
 	t.Run("omitted language and configured fields are preserved while server fields merge", func(t *testing.T) {
-		keys, listDiags := types.ListValueFrom(ctx, types.StringType, []string{"first", "second"})
-		requireNoDiagnostics(t, listDiags)
+		keys := stringSetFromSlice([]string{"first", "second"})
 		model := vectorIndexStateModel()
 		model.MetadataConfiguration = requireVectorIndexMetadataObject(t, &vectorIndexMetadataModel{
 			NonFilterableMetadataKeys: keys,
-			TextSearchConfigurations: []vectorTextSearchConfigModel{
+			TextSearchConfigurations: requireVectorTextSearchConfigSet(t, []vectorTextSearchConfigModel{
 				{MetadataKey: types.StringValue("body"), Language: types.StringValue("en"), Status: types.StringValue("ACTIVE")},
 				{MetadataKey: types.StringValue("title"), Language: types.StringValue("fr"), Status: types.StringNull()},
-			},
+			}),
 		})
 		index := rustfs.VectorIndex{
 			VectorBucketName: "vectors-a",
@@ -542,21 +767,87 @@ func TestApplyVectorIndex(t *testing.T) {
 		}
 		var gotKeys []string
 		requireNoDiagnostics(t, metadata.NonFilterableMetadataKeys.ElementsAs(ctx, &gotKeys, false))
-		if len(gotKeys) != 2 || gotKeys[0] != "first" || gotKeys[1] != "second" {
-			t.Errorf("non_filterable_metadata_keys = %v, want configured order [first second]", gotKeys)
+		if len(gotKeys) != 2 || !metadata.NonFilterableMetadataKeys.Equal(stringSetFromSlice([]string{"first", "second"})) {
+			t.Errorf("non_filterable_metadata_keys = %v, want configured set [first second]", gotKeys)
 		}
-		fields := metadata.TextSearchConfigurations
+		fields := requireVectorTextSearchConfigFields(t, metadata.TextSearchConfigurations)
 		if len(fields) != 3 {
 			t.Fatalf("text_search_configurations = %+v, want 3 entries", fields)
 		}
-		if fields[0].MetadataKey.ValueString() != "body" || fields[0].Language.ValueString() != "en" || fields[0].Status.ValueString() != "BUILDING" {
-			t.Errorf("body field = %+v, want preserved language en and server status BUILDING", fields[0])
+		body := requireVectorTextSearchFieldByKey(t, fields, "body")
+		if body.Language.ValueString() != "en" || body.Status.ValueString() != "BUILDING" {
+			t.Errorf("body field = %+v, want preserved language en and server status BUILDING", body)
 		}
-		if fields[1].MetadataKey.ValueString() != "title" || fields[1].Language.ValueString() != "fr" || !fields[1].Status.IsNull() {
-			t.Errorf("title field = %+v, want configured values preserved despite server omission", fields[1])
+		title := requireVectorTextSearchFieldByKey(t, fields, "title")
+		if title.Language.ValueString() != "fr" || !title.Status.IsNull() {
+			t.Errorf("title field = %+v, want configured values preserved despite server omission", title)
 		}
-		if fields[2].MetadataKey.ValueString() != "summary" || fields[2].Language.ValueString() != "de" || fields[2].Status.ValueString() != "ACTIVE" {
-			t.Errorf("summary field = %+v, want server values", fields[2])
+		summary := requireVectorTextSearchFieldByKey(t, fields, "summary")
+		if summary.Language.ValueString() != "de" || summary.Status.ValueString() != "ACTIVE" {
+			t.Errorf("summary field = %+v, want server values", summary)
+		}
+	})
+
+	t.Run("preserves configured non-filterable keys when server normalizes or deduplicates them", func(t *testing.T) {
+		model := vectorIndexStateModel()
+		model.MetadataConfiguration = requireVectorIndexMetadataObject(t, &vectorIndexMetadataModel{
+			NonFilterableMetadataKeys: stringSetFromSlice([]string{"internal", "private"}),
+			TextSearchConfigurations:  types.SetNull(vectorTextSearchConfigObjectType),
+		})
+		index := rustfs.VectorIndex{
+			VectorBucketName: "vectors-a",
+			Name:             "idx-1",
+			ARN:              testVectorIndexARN,
+			Dimension:        3,
+			DistanceMetric:   "cosine",
+			MetadataConfiguration: &rustfs.VectorIndexMetadataConfiguration{
+				// Server returned a non-empty subset and duplicate, normalized order.
+				NonFilterableMetadataKeys: []string{"private", "private"},
+			},
+		}
+		diags := applyVectorIndex(ctx, model, index)
+		requireNoDiagnostics(t, diags)
+		metadata := requireVectorIndexMetadataView(t, model.MetadataConfiguration)
+		if metadata == nil {
+			t.Fatal("metadata_configuration unexpectedly dropped")
+		}
+		if !metadata.NonFilterableMetadataKeys.Equal(stringSetFromSlice([]string{"internal", "private"})) {
+			t.Errorf("non_filterable_metadata_keys = %v, want configured set", metadata.NonFilterableMetadataKeys)
+		}
+	})
+
+	t.Run("empty configured collections round-trip when server omits or empties metadata", func(t *testing.T) {
+		for _, incoming := range []*rustfs.VectorIndexMetadataConfiguration{
+			nil,
+			{},
+		} {
+			model := vectorIndexStateModel()
+			model.MetadataConfiguration = requireVectorIndexMetadataObject(t, &vectorIndexMetadataModel{
+				NonFilterableMetadataKeys: types.SetValueMust(types.StringType, []attr.Value{}),
+				TextSearchConfigurations:  types.SetValueMust(vectorTextSearchConfigObjectType, []attr.Value{}),
+			})
+			index := rustfs.VectorIndex{
+				VectorBucketName:      "vectors-a",
+				Name:                  "idx-1",
+				ARN:                   testVectorIndexARN,
+				Dimension:             3,
+				DistanceMetric:        "cosine",
+				MetadataConfiguration: incoming,
+			}
+			diags := applyVectorIndex(ctx, model, index)
+			requireNoDiagnostics(t, diags)
+			metadata := requireVectorIndexMetadataView(t, model.MetadataConfiguration)
+			if metadata == nil {
+				t.Fatal("known empty metadata_configuration must round-trip, got null")
+			}
+			if metadata.NonFilterableMetadataKeys.IsNull() || metadata.NonFilterableMetadataKeys.IsUnknown() ||
+				len(metadata.NonFilterableMetadataKeys.Elements()) != 0 {
+				t.Errorf("non_filterable_metadata_keys = %v, want known empty set", metadata.NonFilterableMetadataKeys)
+			}
+			if metadata.TextSearchConfigurations.IsNull() || metadata.TextSearchConfigurations.IsUnknown() ||
+				len(metadata.TextSearchConfigurations.Elements()) != 0 {
+				t.Errorf("text_search_configurations = %v, want known empty set", metadata.TextSearchConfigurations)
+			}
 		}
 	})
 
@@ -596,12 +887,12 @@ func TestApplyVectorIndex(t *testing.T) {
 	t.Run("sanitizes unknown fields in preserved configured blocks", func(t *testing.T) {
 		model := vectorIndexCreatePlan()
 		model.MetadataConfiguration = rawVectorIndexMetadataObject(t, &vectorIndexMetadataModel{
-			NonFilterableMetadataKeys: types.ListUnknown(types.StringType),
-			TextSearchConfigurations: []vectorTextSearchConfigModel{{
+			NonFilterableMetadataKeys: types.SetUnknown(types.StringType),
+			TextSearchConfigurations: requireVectorTextSearchConfigSet(t, []vectorTextSearchConfigModel{{
 				MetadataKey: types.StringValue("body"),
 				Language:    types.StringUnknown(),
 				Status:      types.StringUnknown(),
-			}},
+			}}),
 		})
 		model.EncryptionConfiguration = rawVectorIndexEncryptionObject(t, &vectorIndexEncryptionModel{
 			SSEType:   types.StringUnknown(),
@@ -620,7 +911,7 @@ func TestApplyVectorIndex(t *testing.T) {
 		if metadata == nil || !metadata.NonFilterableMetadataKeys.IsNull() {
 			t.Errorf("unknown metadata keys should resolve to null: %+v", metadata)
 		}
-		field := metadata.TextSearchConfigurations[0]
+		field := requireVectorTextSearchFieldByKey(t, requireVectorTextSearchConfigFields(t, metadata.TextSearchConfigurations), "body")
 		if !field.Language.IsNull() || !field.Status.IsNull() {
 			t.Errorf("unknown language/status should resolve to null: %+v", field)
 		}
@@ -634,7 +925,7 @@ func TestApplyVectorIndex(t *testing.T) {
 	t.Run("drops all-unknown optional blocks when server omits them", func(t *testing.T) {
 		model := vectorIndexCreatePlan()
 		model.MetadataConfiguration = rawVectorIndexMetadataObject(t, &vectorIndexMetadataModel{
-			NonFilterableMetadataKeys: types.ListUnknown(types.StringType),
+			NonFilterableMetadataKeys: types.SetUnknown(types.StringType),
 		})
 		model.EncryptionConfiguration = rawVectorIndexEncryptionObject(t, &vectorIndexEncryptionModel{
 			SSEType:   types.StringUnknown(),
@@ -655,7 +946,7 @@ func TestApplyVectorIndex(t *testing.T) {
 		}
 	})
 
-	t.Run("metadata without non-filterable keys leaves list null", func(t *testing.T) {
+	t.Run("metadata without non-filterable keys leaves set null", func(t *testing.T) {
 		model := vectorIndexStateModel()
 		index := rustfs.VectorIndex{
 			VectorBucketName: "vectors-a",
@@ -680,27 +971,25 @@ func TestVectorIndexObjectConversion(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	t.Run("metadata object rejects non-list fields", func(t *testing.T) {
+	t.Run("metadata object rejects non-set fields", func(t *testing.T) {
 		object := types.ObjectValueMust(map[string]attr.Type{
 			"non_filterable_metadata_keys": types.StringType,
-			"text_search_configurations": types.ListType{
-				ElemType: types.ObjectType{AttrTypes: vectorTextSearchConfigAttrTypes},
-			},
+			"text_search_configurations":   vectorTextSearchConfigSetType,
 		}, map[string]attr.Value{
-			"non_filterable_metadata_keys": types.StringValue("not-a-list"),
-			"text_search_configurations":   types.ListNull(types.ObjectType{AttrTypes: vectorTextSearchConfigAttrTypes}),
+			"non_filterable_metadata_keys": types.StringValue("not-a-set"),
+			"text_search_configurations":   types.SetNull(vectorTextSearchConfigObjectType),
 		})
 		_, diags := vectorIndexMetadataFromObject(ctx, object)
 		assertErrorDiagnostic(t, diags, "Unexpected metadata_configuration type", "non_filterable_metadata_keys")
 	})
 
-	t.Run("metadata object rejects non-list text configurations", func(t *testing.T) {
+	t.Run("metadata object rejects non-set text configurations", func(t *testing.T) {
 		object := types.ObjectValueMust(map[string]attr.Type{
-			"non_filterable_metadata_keys": types.ListType{ElemType: types.StringType},
+			"non_filterable_metadata_keys": types.SetType{ElemType: types.StringType},
 			"text_search_configurations":   types.StringType,
 		}, map[string]attr.Value{
-			"non_filterable_metadata_keys": types.ListNull(types.StringType),
-			"text_search_configurations":   types.StringValue("not-a-list"),
+			"non_filterable_metadata_keys": types.SetNull(types.StringType),
+			"text_search_configurations":   types.StringValue("not-a-set"),
 		})
 		_, diags := vectorIndexMetadataFromObject(ctx, object)
 		assertErrorDiagnostic(t, diags, "Unexpected metadata_configuration type", "text_search_configurations")
@@ -748,7 +1037,7 @@ func TestVectorIndexObjectConversion(t *testing.T) {
 
 	t.Run("encoding resolves unknown fields to null", func(t *testing.T) {
 		metadata := requireVectorIndexMetadataView(t, requireVectorIndexMetadataObject(t, &vectorIndexMetadataModel{
-			NonFilterableMetadataKeys: types.ListUnknown(types.StringType),
+			NonFilterableMetadataKeys: types.SetUnknown(types.StringType),
 		}))
 		if metadata == nil || !metadata.NonFilterableMetadataKeys.IsNull() {
 			t.Errorf("unknown metadata keys should encode as null: %+v", metadata)
@@ -759,6 +1048,73 @@ func TestVectorIndexObjectConversion(t *testing.T) {
 		}))
 		if encryption == nil || !encryption.SSEType.IsNull() || !encryption.KMSKeyARN.IsNull() {
 			t.Errorf("unknown encryption fields should encode as null: %+v", encryption)
+		}
+	})
+
+	t.Run("encoding sanitizes unknown nested text-search fields and non-filterable set members", func(t *testing.T) {
+		keysWithUnknown := types.SetValueMust(types.StringType, []attr.Value{
+			types.StringValue("private"),
+			types.StringUnknown(),
+		})
+		object := requireVectorIndexMetadataObject(t, &vectorIndexMetadataModel{
+			NonFilterableMetadataKeys: keysWithUnknown,
+			TextSearchConfigurations: requireVectorTextSearchConfigSet(t, []vectorTextSearchConfigModel{
+				{MetadataKey: types.StringValue("kept"), Language: types.StringUnknown(), Status: types.StringUnknown()},
+				{MetadataKey: types.StringUnknown(), Language: types.StringValue("en")},
+			}),
+		})
+		metadata := requireVectorIndexMetadataView(t, object)
+		if metadata == nil {
+			t.Fatal("metadata unexpectedly nil")
+		}
+		keys := stringSliceFromSet(ctx, metadata.NonFilterableMetadataKeys)
+		if len(keys) != 1 || keys[0] != "private" {
+			t.Errorf("non_filterable_metadata_keys = %v, want [private]", keys)
+		}
+		fields := requireVectorTextSearchConfigFields(t, metadata.TextSearchConfigurations)
+		if len(fields) != 1 || fields[0].MetadataKey.ValueString() != "kept" {
+			t.Fatalf("fields = %+v, want only kept entry", fields)
+		}
+		if !fields[0].Language.IsNull() || !fields[0].Status.IsNull() {
+			t.Errorf("unknown language/status should resolve to null: %+v", fields[0])
+		}
+	})
+
+	t.Run("known empty sets encode as known empty sets", func(t *testing.T) {
+		object := requireVectorIndexMetadataObject(t, &vectorIndexMetadataModel{
+			NonFilterableMetadataKeys: types.SetValueMust(types.StringType, []attr.Value{}),
+			TextSearchConfigurations:  types.SetValueMust(vectorTextSearchConfigObjectType, []attr.Value{}),
+		})
+		metadata := requireVectorIndexMetadataView(t, object)
+		if metadata == nil {
+			t.Fatal("metadata unexpectedly nil")
+		}
+		if metadata.NonFilterableMetadataKeys.IsNull() || metadata.NonFilterableMetadataKeys.IsUnknown() ||
+			len(metadata.NonFilterableMetadataKeys.Elements()) != 0 {
+			t.Errorf("non_filterable_metadata_keys = %v, want known empty set", metadata.NonFilterableMetadataKeys)
+		}
+		if metadata.TextSearchConfigurations.IsNull() || metadata.TextSearchConfigurations.IsUnknown() ||
+			len(metadata.TextSearchConfigurations.Elements()) != 0 {
+			t.Errorf("text_search_configurations = %v, want known empty set", metadata.TextSearchConfigurations)
+		}
+	})
+
+	t.Run("reordered sets encode as equal objects", func(t *testing.T) {
+		fields := []vectorTextSearchConfigModel{
+			{MetadataKey: types.StringValue("body"), Language: types.StringValue("en"), Status: types.StringNull()},
+			{MetadataKey: types.StringValue("title"), Language: types.StringNull(), Status: types.StringValue("ACTIVE")},
+		}
+		reordered := []vectorTextSearchConfigModel{fields[1], fields[0]}
+		objectOne := requireVectorIndexMetadataObject(t, &vectorIndexMetadataModel{
+			NonFilterableMetadataKeys: stringSetFromSlice([]string{"alpha", "beta"}),
+			TextSearchConfigurations:  requireVectorTextSearchConfigSet(t, fields),
+		})
+		objectTwo := requireVectorIndexMetadataObject(t, &vectorIndexMetadataModel{
+			NonFilterableMetadataKeys: stringSetFromSlice([]string{"beta", "alpha"}),
+			TextSearchConfigurations:  requireVectorTextSearchConfigSet(t, reordered),
+		})
+		if !objectOne.Equal(objectTwo) {
+			t.Errorf("reordered sets produced unequal objects:\none:  %v\ntwo: %v", objectOne, objectTwo)
 		}
 	})
 }
@@ -846,14 +1202,12 @@ func TestVectorIndexResourceLifecyclePaths(t *testing.T) {
 		client := httptestClient(t, server)
 		h := newCRUDHarness(t, NewVectorIndexResource(), client)
 		plan := vectorIndexCreatePlan()
-		keys, diags := types.ListValueFrom(context.Background(), types.StringType, []string{"private"})
-		requireNoDiagnostics(t, diags)
 		plan.MetadataConfiguration = requireVectorIndexMetadataObject(t, &vectorIndexMetadataModel{
-			NonFilterableMetadataKeys: keys,
-			TextSearchConfigurations: []vectorTextSearchConfigModel{{
+			NonFilterableMetadataKeys: stringSetFromSlice([]string{"private"}),
+			TextSearchConfigurations: requireVectorTextSearchConfigSet(t, []vectorTextSearchConfigModel{{
 				MetadataKey: types.StringValue("body"),
 				Language:    types.StringValue("en"),
-			}},
+			}}),
 		})
 		plan.EncryptionConfiguration = requireVectorIndexEncryptionObject(t, &vectorIndexEncryptionModel{
 			SSEType:   types.StringValue("AES256"),
@@ -878,6 +1232,50 @@ func TestVectorIndexResourceLifecyclePaths(t *testing.T) {
 		}
 	})
 
+	t.Run("create: explicit empty metadata sets round-trip in state", func(t *testing.T) {
+		serverIndex := `{"index":{"vectorBucketName":"vectors-a","indexName":"idx-1","indexArn":"` +
+			testVectorIndexARN + `","creationTime":1700000000.0,"dataType":"float32","dimension":128,` +
+			`"distanceMetric":"cosine","indexMode":"ENHANCED"}}`
+		server := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/rustfs/admin/v3/healthinfo" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"version":"refs/tags/1.1.0"}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/CreateIndex" {
+				_, _ = io.WriteString(w, `{"indexArn":"`+testVectorIndexARN+`"}`)
+				return
+			}
+			_, _ = io.WriteString(w, serverIndex)
+		})
+		client := httptestClient(t, server)
+		h := newCRUDHarness(t, NewVectorIndexResource(), client)
+		plan := vectorIndexCreatePlan()
+		plan.MetadataConfiguration = requireVectorIndexMetadataObject(t, &vectorIndexMetadataModel{
+			NonFilterableMetadataKeys: types.SetValueMust(types.StringType, []attr.Value{}),
+			TextSearchConfigurations:  types.SetValueMust(vectorTextSearchConfigObjectType, []attr.Value{}),
+		})
+
+		resp := h.create(plan)
+
+		requireNoDiagnostics(t, resp.Diagnostics)
+		var got vectorIndexModel
+		requireNoDiagnostics(t, resp.State.Get(context.Background(), &got))
+		metadata := requireVectorIndexMetadataView(t, got.MetadataConfiguration)
+		if metadata == nil {
+			t.Fatal("explicit empty metadata_configuration was dropped from state")
+		}
+		if metadata.NonFilterableMetadataKeys.IsNull() || metadata.NonFilterableMetadataKeys.IsUnknown() ||
+			len(metadata.NonFilterableMetadataKeys.Elements()) != 0 {
+			t.Errorf("non_filterable_metadata_keys = %v, want known empty set", metadata.NonFilterableMetadataKeys)
+		}
+		if metadata.TextSearchConfigurations.IsNull() || metadata.TextSearchConfigurations.IsUnknown() ||
+			len(metadata.TextSearchConfigurations.Elements()) != 0 {
+			t.Errorf("text_search_configurations = %v, want known empty set", metadata.TextSearchConfigurations)
+		}
+	})
+
 	t.Run("create: preserves omitted language, metadata and encryption round-trip", func(t *testing.T) {
 		serverIndex := `{"index":{"vectorBucketName":"vectors-a","indexName":"idx-1","indexArn":"` +
 			testVectorIndexARN + `","creationTime":1700000000.0,"dataType":"float32","dimension":128,` +
@@ -899,15 +1297,13 @@ func TestVectorIndexResourceLifecyclePaths(t *testing.T) {
 		client := httptestClient(t, server)
 		h := newCRUDHarness(t, NewVectorIndexResource(), client)
 		plan := vectorIndexCreatePlan()
-		keys, listDiags := types.ListValueFrom(context.Background(), types.StringType, []string{"private"})
-		requireNoDiagnostics(t, listDiags)
 		plan.MetadataConfiguration = requireVectorIndexMetadataObject(t, &vectorIndexMetadataModel{
-			NonFilterableMetadataKeys: keys,
-			TextSearchConfigurations: []vectorTextSearchConfigModel{{
+			NonFilterableMetadataKeys: stringSetFromSlice([]string{"private"}),
+			TextSearchConfigurations: requireVectorTextSearchConfigSet(t, []vectorTextSearchConfigModel{{
 				MetadataKey: types.StringValue("body"),
 				Language:    types.StringValue("en"),
 				Status:      types.StringUnknown(),
-			}},
+			}}),
 		})
 		plan.EncryptionConfiguration = requireVectorIndexEncryptionObject(t, &vectorIndexEncryptionModel{
 			SSEType:   types.StringValue("AES256"),
@@ -923,11 +1319,12 @@ func TestVectorIndexResourceLifecyclePaths(t *testing.T) {
 		if metadata == nil {
 			t.Fatal("metadata_configuration loss after apply")
 		}
-		if metadata.TextSearchConfigurations[0].Language.ValueString() != "en" {
-			t.Errorf("configured language en was not preserved: %+v", metadata.TextSearchConfigurations[0])
+		field := requireVectorTextSearchFieldByKey(t, requireVectorTextSearchConfigFields(t, metadata.TextSearchConfigurations), "body")
+		if field.Language.ValueString() != "en" {
+			t.Errorf("configured language en was not preserved: %+v", field)
 		}
-		if metadata.TextSearchConfigurations[0].Status.ValueString() != "ACTIVE" {
-			t.Errorf("server status was not stored: %+v", metadata.TextSearchConfigurations[0])
+		if field.Status.ValueString() != "ACTIVE" {
+			t.Errorf("server status was not stored: %+v", field)
 		}
 		encryption := requireVectorIndexEncryptionView(t, got.EncryptionConfiguration)
 		if encryption == nil || encryption.SSEType.ValueString() != "AES256" {
@@ -958,11 +1355,11 @@ func TestVectorIndexResourceLifecyclePaths(t *testing.T) {
 		client, recorder := routedClient(t, vectorRoutes()...)
 		h := newCRUDHarness(t, NewVectorIndexResource(), client)
 		plan := vectorIndexCreatePlan()
-		plan.MetadataConfiguration = requireVectorIndexMetadataObject(t, &vectorIndexMetadataModel{
-			NonFilterableMetadataKeys: types.ListNull(types.StringType),
-			TextSearchConfigurations: []vectorTextSearchConfigModel{{
+		plan.MetadataConfiguration = rawVectorIndexMetadataObject(t, &vectorIndexMetadataModel{
+			NonFilterableMetadataKeys: types.SetNull(types.StringType),
+			TextSearchConfigurations: requireVectorTextSearchConfigSet(t, []vectorTextSearchConfigModel{{
 				MetadataKey: types.StringUnknown(),
-			}},
+			}}),
 		})
 
 		resp := h.create(plan)
