@@ -6,6 +6,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -29,8 +30,47 @@ resource "rustfs_vector_bucket" "test" {
   name = %q
 }
 
-data "rustfs_vector_buckets" "all" {}
+data "rustfs_vector_buckets" "all" {
+  depends_on = [rustfs_vector_bucket.test]
+}
 `, name)
+}
+
+// testAccVectorBucketListed checks that the vector_buckets data source lists
+// the managed bucket by name with the same ARN and a creation time. The test
+// runs in parallel with other vector tests, so the bucket is not necessarily
+// entry 0.
+func testAccVectorBucketListed() resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		bucketState, ok := s.RootModule().Resources["rustfs_vector_bucket.test"]
+		if !ok {
+			return fmt.Errorf("rustfs_vector_bucket.test not found in state")
+		}
+		bucketName := bucketState.Primary.Attributes["name"]
+		bucketARN := bucketState.Primary.Attributes["arn"]
+		listState, ok := s.RootModule().Resources["data.rustfs_vector_buckets.all"]
+		if !ok {
+			return fmt.Errorf("data.rustfs_vector_buckets.all not found in state")
+		}
+		count, err := strconv.Atoi(listState.Primary.Attributes["buckets.#"])
+		if err != nil {
+			return fmt.Errorf("data.rustfs_vector_buckets.all has no readable buckets count: %w", err)
+		}
+		for i := 0; i < count; i++ {
+			prefix := fmt.Sprintf("buckets.%d.", i)
+			if listState.Primary.Attributes[prefix+"name"] != bucketName {
+				continue
+			}
+			if got := listState.Primary.Attributes[prefix+"arn"]; got != bucketARN {
+				return fmt.Errorf("vector bucket %q listed with arn %q, want %q", bucketName, got, bucketARN)
+			}
+			if listState.Primary.Attributes[prefix+"created_at"] == "" {
+				return fmt.Errorf("vector bucket %q listed without created_at", bucketName)
+			}
+			return nil
+		}
+		return fmt.Errorf("data.rustfs_vector_buckets.all did not list vector bucket %q (got %d buckets)", bucketName, count)
+	}
 }
 
 func TestAccVectorBucketResource(t *testing.T) {
@@ -51,6 +91,7 @@ func TestAccVectorBucketResource(t *testing.T) {
 					resource.TestCheckResourceAttrSet(resourceName, "created_at"),
 					resource.TestCheckResourceAttrSet("data.rustfs_vector_buckets.all", "buckets.0.name"),
 					resource.TestCheckResourceAttrSet("data.rustfs_vector_buckets.all", "buckets.0.arn"),
+					testAccVectorBucketListed(),
 				),
 			},
 			{
@@ -202,19 +243,33 @@ func TestAccVectorBucketTagsResource(t *testing.T) {
 	})
 }
 
-func testAccVectorIndexConfig(bucketName string) string {
-	return testAccProviderConfig() + fmt.Sprintf(`
-resource "rustfs_vector_bucket" "test" {
-  name = %q
+// testAccCreateVectorBucket creates a vector bucket out of band for tests
+// whose resource is an index. RustFS 1.1.0 queues index retirement for
+// background vector maintenance (disabled by default, discovery every 300s),
+// so a vector bucket that ever held an index refuses DeleteVectorBucket with
+// 409 ConflictException until that maintenance runs. Keeping the bucket out of
+// Terraform state lets the index tests destroy their indexes cleanly; the
+// ephemeral acceptance fixture removes the bucket with its data volume.
+func testAccCreateVectorBucket(t *testing.T, name string) {
+	t.Helper()
+	admin := testAccAdminClient()
+	service := admin.ForService(rustfs.ServiceS3Vectors, rustfs.WithSigningRegion(vectorServiceRegion()))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := service.CreateVectorBucket(ctx, name); err != nil {
+		t.Fatalf("failed to create vector bucket %s out of band: %v", name, err)
+	}
 }
 
+func testAccVectorIndexConfig(bucketName string) string {
+	return testAccProviderConfig() + fmt.Sprintf(`
 resource "rustfs_vector_index" "cosine" {
-  vector_bucket   = rustfs_vector_bucket.test.name
+  vector_bucket   = %q
   name            = "cosine-index"
   dimension       = 8
   distance_metric = "cosine"
 
-  metadata_configuration {
+  metadata_configuration = {
     non_filterable_metadata_keys = ["private"]
 
     text_search_configurations = [{
@@ -225,21 +280,24 @@ resource "rustfs_vector_index" "cosine" {
 }
 
 resource "rustfs_vector_index" "euclidean" {
-  vector_bucket   = rustfs_vector_bucket.test.name
+  vector_bucket   = %q
   name            = "euclidean-index"
   dimension       = 4
   distance_metric = "euclidean"
 }
 
 data "rustfs_vector_indexes" "test" {
-  vector_bucket = rustfs_vector_bucket.test.name
+  vector_bucket = %q
+
+  depends_on = [rustfs_vector_index.cosine, rustfs_vector_index.euclidean]
 }
-`, bucketName)
+`, bucketName, bucketName, bucketName)
 }
 
 func TestAccVectorIndexResource(t *testing.T) {
 	testAccSkipUnlessVectorVectors(t)
 	bucketName := fmt.Sprintf("tf-test-vector-index-%d", acctest.RandInt())
+	testAccCreateVectorBucket(t, bucketName)
 	cosineName := "rustfs_vector_index.cosine"
 	euclideanName := "rustfs_vector_index.euclidean"
 
@@ -297,12 +355,8 @@ func testAccDeleteVectorIndexOutOfBand(t *testing.T, bucketName, indexName strin
 
 func testAccVectorIndexDriftConfig(bucketName string) string {
 	return testAccProviderConfig() + fmt.Sprintf(`
-resource "rustfs_vector_bucket" "test" {
-  name = %q
-}
-
 resource "rustfs_vector_index" "test" {
-  vector_bucket   = rustfs_vector_bucket.test.name
+  vector_bucket   = %q
   name            = "drift-index"
   dimension       = 4
   distance_metric = "cosine"
@@ -313,6 +367,7 @@ resource "rustfs_vector_index" "test" {
 func TestAccVectorIndex_outOfBandDelete(t *testing.T) {
 	testAccSkipUnlessVectorVectors(t)
 	bucketName := fmt.Sprintf("tf-test-vector-drift-%d", acctest.RandInt())
+	testAccCreateVectorBucket(t, bucketName)
 	indexName := "rustfs_vector_index.test"
 
 	resource.ParallelTest(t, resource.TestCase{

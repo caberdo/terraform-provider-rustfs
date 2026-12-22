@@ -12,6 +12,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -40,17 +41,22 @@ type vectorIndexResource struct {
 }
 
 type vectorIndexModel struct {
-	VectorBucket            types.String                `tfsdk:"vector_bucket"`
-	Name                    types.String                `tfsdk:"name"`
-	Id                      types.String                `tfsdk:"id"`
-	Dimension               types.Int64                 `tfsdk:"dimension"`
-	DistanceMetric          types.String                `tfsdk:"distance_metric"`
-	DataType                types.String                `tfsdk:"data_type"`
-	MetadataConfiguration   *vectorIndexMetadataModel   `tfsdk:"metadata_configuration"`
-	EncryptionConfiguration *vectorIndexEncryptionModel `tfsdk:"encryption_configuration"`
-	ARN                     types.String                `tfsdk:"arn"`
-	CreationTime            types.String                `tfsdk:"creation_time"`
-	IndexMode               types.String                `tfsdk:"index_mode"`
+	VectorBucket   types.String `tfsdk:"vector_bucket"`
+	Name           types.String `tfsdk:"name"`
+	Id             types.String `tfsdk:"id"`
+	Dimension      types.Int64  `tfsdk:"dimension"`
+	DistanceMetric types.String `tfsdk:"distance_metric"`
+	DataType       types.String `tfsdk:"data_type"`
+	// The two Optional+Computed SingleNestedAttributes are held as
+	// types.Object, not pointers to structs, because an omitted block plans
+	// as an unknown object and the framework cannot decode an unknown value
+	// into *struct. The view structs below are decoded only from known
+	// objects.
+	MetadataConfiguration   types.Object `tfsdk:"metadata_configuration"`
+	EncryptionConfiguration types.Object `tfsdk:"encryption_configuration"`
+	ARN                     types.String `tfsdk:"arn"`
+	CreationTime            types.String `tfsdk:"creation_time"`
+	IndexMode               types.String `tfsdk:"index_mode"`
 }
 
 type vectorIndexMetadataModel struct {
@@ -67,6 +73,144 @@ type vectorTextSearchConfigModel struct {
 type vectorIndexEncryptionModel struct {
 	SSEType   types.String `tfsdk:"sse_type"`
 	KMSKeyARN types.String `tfsdk:"kms_key_arn"`
+}
+
+var vectorTextSearchConfigAttrTypes = map[string]attr.Type{
+	"metadata_key": types.StringType,
+	"language":     types.StringType,
+	"status":       types.StringType,
+}
+
+var vectorIndexMetadataAttrTypes = map[string]attr.Type{
+	"non_filterable_metadata_keys": types.ListType{ElemType: types.StringType},
+	"text_search_configurations": types.ListType{
+		ElemType: types.ObjectType{AttrTypes: vectorTextSearchConfigAttrTypes},
+	},
+}
+
+var vectorIndexEncryptionAttrTypes = map[string]attr.Type{
+	"sse_type":    types.StringType,
+	"kms_key_arn": types.StringType,
+}
+
+// vectorIndexMetadataFromObject decodes a known metadata_configuration object
+// into its view struct. A null or unknown object is treated as absent, which
+// is what an omitted Optional+Computed block looks like in a create plan.
+func vectorIndexMetadataFromObject(ctx context.Context, object types.Object) (*vectorIndexMetadataModel, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if object.IsNull() || object.IsUnknown() {
+		return nil, diags
+	}
+	attrs := object.Attributes()
+	keys, ok := attrs["non_filterable_metadata_keys"].(types.List)
+	if !ok {
+		diags.AddError(
+			"Unexpected metadata_configuration type",
+			fmt.Sprintf("non_filterable_metadata_keys is %T, want types.List", attrs["non_filterable_metadata_keys"]),
+		)
+		return nil, diags
+	}
+	fieldsAttr, ok := attrs["text_search_configurations"].(types.List)
+	if !ok {
+		diags.AddError(
+			"Unexpected metadata_configuration type",
+			fmt.Sprintf("text_search_configurations is %T, want types.List", attrs["text_search_configurations"]),
+		)
+		return nil, diags
+	}
+	metadata := &vectorIndexMetadataModel{NonFilterableMetadataKeys: keys}
+	if !fieldsAttr.IsNull() && !fieldsAttr.IsUnknown() {
+		var fields []vectorTextSearchConfigModel
+		diags.Append(fieldsAttr.ElementsAs(ctx, &fields, false)...)
+		if diags.HasError() {
+			return nil, diags
+		}
+		metadata.TextSearchConfigurations = fields
+	}
+	return metadata, diags
+}
+
+// vectorIndexMetadataObject encodes a metadata view into its Terraform object.
+// A nil view becomes a null object; unknown fields are resolved to null so no
+// unknown value reaches state.
+func vectorIndexMetadataObject(ctx context.Context, metadata *vectorIndexMetadataModel) (types.Object, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if metadata == nil {
+		return types.ObjectNull(vectorIndexMetadataAttrTypes), diags
+	}
+	keys := metadata.NonFilterableMetadataKeys
+	if keys.IsUnknown() {
+		keys = types.ListNull(types.StringType)
+	}
+	fieldsList := types.ListNull(types.ObjectType{AttrTypes: vectorTextSearchConfigAttrTypes})
+	if len(metadata.TextSearchConfigurations) > 0 {
+		var listDiags diag.Diagnostics
+		fieldsList, listDiags = types.ListValueFrom(
+			ctx,
+			types.ObjectType{AttrTypes: vectorTextSearchConfigAttrTypes},
+			metadata.TextSearchConfigurations,
+		)
+		diags.Append(listDiags...)
+		if diags.HasError() {
+			return types.ObjectNull(vectorIndexMetadataAttrTypes), diags
+		}
+	}
+	object, objectDiags := types.ObjectValue(vectorIndexMetadataAttrTypes, map[string]attr.Value{
+		"non_filterable_metadata_keys": keys,
+		"text_search_configurations":   fieldsList,
+	})
+	diags.Append(objectDiags...)
+	return object, diags
+}
+
+// vectorIndexEncryptionFromObject decodes a known encryption_configuration
+// object into its view struct; null or unknown means the block was omitted.
+func vectorIndexEncryptionFromObject(object types.Object) (*vectorIndexEncryptionModel, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if object.IsNull() || object.IsUnknown() {
+		return nil, diags
+	}
+	attrs := object.Attributes()
+	sseType, ok := attrs["sse_type"].(types.String)
+	if !ok {
+		diags.AddError(
+			"Unexpected encryption_configuration type",
+			fmt.Sprintf("sse_type is %T, want types.String", attrs["sse_type"]),
+		)
+		return nil, diags
+	}
+	kmsKeyARN, ok := attrs["kms_key_arn"].(types.String)
+	if !ok {
+		diags.AddError(
+			"Unexpected encryption_configuration type",
+			fmt.Sprintf("kms_key_arn is %T, want types.String", attrs["kms_key_arn"]),
+		)
+		return nil, diags
+	}
+	return &vectorIndexEncryptionModel{SSEType: sseType, KMSKeyARN: kmsKeyARN}, diags
+}
+
+// vectorIndexEncryptionObject encodes an encryption view into its Terraform
+// object. A nil view becomes a null object; unknown fields become null.
+func vectorIndexEncryptionObject(encryption *vectorIndexEncryptionModel) (types.Object, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if encryption == nil {
+		return types.ObjectNull(vectorIndexEncryptionAttrTypes), diags
+	}
+	sseType := encryption.SSEType
+	if sseType.IsUnknown() {
+		sseType = types.StringNull()
+	}
+	kmsKeyARN := encryption.KMSKeyARN
+	if kmsKeyARN.IsUnknown() {
+		kmsKeyARN = types.StringNull()
+	}
+	object, objectDiags := types.ObjectValue(vectorIndexEncryptionAttrTypes, map[string]attr.Value{
+		"sse_type":    sseType,
+		"kms_key_arn": kmsKeyARN,
+	})
+	diags.Append(objectDiags...)
+	return object, diags
 }
 
 // vectorTextSearchLanguages are the analyzer languages RustFS 1.1.0 validates
@@ -300,7 +444,11 @@ func buildCreateVectorIndexInput(ctx context.Context, plan vectorIndexModel) (ru
 		DistanceMetric:   plan.DistanceMetric.ValueString(),
 	}
 
-	if metadata := plan.MetadataConfiguration; metadata != nil {
+	metadata, metadataDiags := vectorIndexMetadataFromObject(ctx, plan.MetadataConfiguration)
+	if metadataDiags.HasError() {
+		return rustfs.CreateVectorIndexInput{}, fmt.Errorf("read metadata_configuration: %v", metadataDiags)
+	}
+	if metadata != nil {
 		config := &rustfs.VectorIndexMetadataConfiguration{}
 		if !metadata.NonFilterableMetadataKeys.IsNull() && !metadata.NonFilterableMetadataKeys.IsUnknown() {
 			var keys []string
@@ -324,7 +472,11 @@ func buildCreateVectorIndexInput(ctx context.Context, plan vectorIndexModel) (ru
 		input.MetadataConfiguration = config
 	}
 
-	if encryption := plan.EncryptionConfiguration; encryption != nil {
+	encryption, encryptionDiags := vectorIndexEncryptionFromObject(plan.EncryptionConfiguration)
+	if encryptionDiags.HasError() {
+		return rustfs.CreateVectorIndexInput{}, fmt.Errorf("read encryption_configuration: %v", encryptionDiags)
+	}
+	if encryption != nil {
 		config := &rustfs.VectorIndexEncryptionConfiguration{}
 		if !encryption.SSEType.IsNull() && !encryption.SSEType.IsUnknown() {
 			config.SSEType = encryption.SSEType.ValueString()
@@ -413,85 +565,92 @@ func vectorIndexEncryptionConfigured(encryption *vectorIndexEncryptionModel) boo
 
 func applyVectorIndexMetadata(ctx context.Context, model *vectorIndexModel, incoming *rustfs.VectorIndexMetadataConfiguration) diag.Diagnostics {
 	var diags diag.Diagnostics
-	existing := model.MetadataConfiguration
+	existing, decodeDiags := vectorIndexMetadataFromObject(ctx, model.MetadataConfiguration)
+	diags.Append(decodeDiags...)
+	if diags.HasError() {
+		return diags
+	}
+
+	var result *vectorIndexMetadataModel
 	if incoming == nil {
 		// A configured metadata block is immutable and the server may omit it
 		// (for example when normalizing an empty configuration). Keep the
 		// configured block rather than reporting a diff, but drop an unknown
 		// plan placeholder and resolve any unknown field so no unknown value
 		// reaches state.
-		if existing == nil {
-			return diags
+		if existing != nil && vectorIndexMetadataConfigured(existing) {
+			result = sanitizeVectorIndexMetadata(existing)
 		}
-		if !vectorIndexMetadataConfigured(existing) {
-			model.MetadataConfiguration = nil
-			return diags
+	} else {
+		metadata := &vectorIndexMetadataModel{
+			NonFilterableMetadataKeys: types.ListNull(types.StringType),
 		}
-		model.MetadataConfiguration = sanitizeVectorIndexMetadata(existing)
+		if existing != nil && !existing.NonFilterableMetadataKeys.IsNull() && !existing.NonFilterableMetadataKeys.IsUnknown() {
+			metadata.NonFilterableMetadataKeys = existing.NonFilterableMetadataKeys
+		}
+		if len(incoming.NonFilterableMetadataKeys) > 0 {
+			var existingKeys []string
+			if existing != nil && !existing.NonFilterableMetadataKeys.IsNull() && !existing.NonFilterableMetadataKeys.IsUnknown() {
+				diags.Append(existing.NonFilterableMetadataKeys.ElementsAs(ctx, &existingKeys, false)...)
+				if diags.HasError() {
+					return diags
+				}
+			}
+			if existing == nil || !sameVectorStringSet(existingKeys, incoming.NonFilterableMetadataKeys) {
+				list, listDiags := types.ListValueFrom(ctx, types.StringType, incoming.NonFilterableMetadataKeys)
+				diags.Append(listDiags...)
+				if listDiags.HasError() {
+					return diags
+				}
+				metadata.NonFilterableMetadataKeys = list
+			}
+		}
+
+		incomingByKey := make(map[string]rustfs.VectorTextSearchConfiguration, len(incoming.TextSearchConfigurations))
+		for _, field := range incoming.TextSearchConfigurations {
+			incomingByKey[field.MetadataKey] = field
+		}
+		seen := make(map[string]struct{}, len(incoming.TextSearchConfigurations))
+		if existing != nil {
+			for _, prior := range existing.TextSearchConfigurations {
+				if prior.MetadataKey.IsNull() || prior.MetadataKey.IsUnknown() {
+					continue
+				}
+				key := prior.MetadataKey.ValueString()
+				if field, ok := incomingByKey[key]; ok {
+					metadata.TextSearchConfigurations = append(metadata.TextSearchConfigurations, mergeVectorTextSearchConfig(prior, field))
+					seen[key] = struct{}{}
+					continue
+				}
+				// Preserve a configured field the server omitted.
+				preserved := prior
+				if preserved.Language.IsUnknown() {
+					preserved.Language = types.StringNull()
+				}
+				if preserved.Status.IsUnknown() {
+					preserved.Status = types.StringNull()
+				}
+				metadata.TextSearchConfigurations = append(metadata.TextSearchConfigurations, preserved)
+			}
+		}
+		for _, field := range incoming.TextSearchConfigurations {
+			if _, ok := seen[field.MetadataKey]; ok {
+				continue
+			}
+			metadata.TextSearchConfigurations = append(
+				metadata.TextSearchConfigurations,
+				mergeVectorTextSearchConfig(vectorTextSearchConfigModel{}, field),
+			)
+		}
+		result = metadata
+	}
+
+	object, encodeDiags := vectorIndexMetadataObject(ctx, result)
+	diags.Append(encodeDiags...)
+	if diags.HasError() {
 		return diags
 	}
-
-	metadata := &vectorIndexMetadataModel{
-		NonFilterableMetadataKeys: types.ListNull(types.StringType),
-	}
-	if existing != nil && !existing.NonFilterableMetadataKeys.IsNull() && !existing.NonFilterableMetadataKeys.IsUnknown() {
-		metadata.NonFilterableMetadataKeys = existing.NonFilterableMetadataKeys
-	}
-	if len(incoming.NonFilterableMetadataKeys) > 0 {
-		var existingKeys []string
-		if existing != nil && !existing.NonFilterableMetadataKeys.IsNull() && !existing.NonFilterableMetadataKeys.IsUnknown() {
-			diags.Append(existing.NonFilterableMetadataKeys.ElementsAs(ctx, &existingKeys, false)...)
-			if diags.HasError() {
-				return diags
-			}
-		}
-		if existing == nil || !sameVectorStringSet(existingKeys, incoming.NonFilterableMetadataKeys) {
-			list, listDiags := types.ListValueFrom(ctx, types.StringType, incoming.NonFilterableMetadataKeys)
-			diags.Append(listDiags...)
-			if listDiags.HasError() {
-				return diags
-			}
-			metadata.NonFilterableMetadataKeys = list
-		}
-	}
-
-	incomingByKey := make(map[string]rustfs.VectorTextSearchConfiguration, len(incoming.TextSearchConfigurations))
-	for _, field := range incoming.TextSearchConfigurations {
-		incomingByKey[field.MetadataKey] = field
-	}
-	seen := make(map[string]struct{}, len(incoming.TextSearchConfigurations))
-	if existing != nil {
-		for _, prior := range existing.TextSearchConfigurations {
-			if prior.MetadataKey.IsNull() || prior.MetadataKey.IsUnknown() {
-				continue
-			}
-			key := prior.MetadataKey.ValueString()
-			if field, ok := incomingByKey[key]; ok {
-				metadata.TextSearchConfigurations = append(metadata.TextSearchConfigurations, mergeVectorTextSearchConfig(prior, field))
-				seen[key] = struct{}{}
-				continue
-			}
-			// Preserve a configured field the server omitted.
-			preserved := prior
-			if preserved.Language.IsUnknown() {
-				preserved.Language = types.StringNull()
-			}
-			if preserved.Status.IsUnknown() {
-				preserved.Status = types.StringNull()
-			}
-			metadata.TextSearchConfigurations = append(metadata.TextSearchConfigurations, preserved)
-		}
-	}
-	for _, field := range incoming.TextSearchConfigurations {
-		if _, ok := seen[field.MetadataKey]; ok {
-			continue
-		}
-		metadata.TextSearchConfigurations = append(
-			metadata.TextSearchConfigurations,
-			mergeVectorTextSearchConfig(vectorTextSearchConfigModel{}, field),
-		)
-	}
-	model.MetadataConfiguration = metadata
+	model.MetadataConfiguration = object
 	return diags
 }
 
@@ -525,48 +684,62 @@ func sanitizeVectorIndexMetadata(metadata *vectorIndexMetadataModel) *vectorInde
 	return cleaned
 }
 
-func applyVectorIndexEncryption(model *vectorIndexModel, incoming *rustfs.VectorIndexEncryptionConfiguration) {
+func applyVectorIndexEncryption(model *vectorIndexModel, incoming *rustfs.VectorIndexEncryptionConfiguration) diag.Diagnostics {
+	var diags diag.Diagnostics
+	existing, decodeDiags := vectorIndexEncryptionFromObject(model.EncryptionConfiguration)
+	diags.Append(decodeDiags...)
+	if diags.HasError() {
+		return diags
+	}
+
+	var result *vectorIndexEncryptionModel
 	if incoming == nil {
 		// Preserve configured encryption when the server omits the block, but
 		// drop an all-unknown Optional+Computed plan placeholder and resolve
 		// any unknown field so no unknown value reaches state.
-		if model.EncryptionConfiguration == nil {
-			return
+		if existing != nil && vectorIndexEncryptionConfigured(existing) {
+			result = &vectorIndexEncryptionModel{
+				SSEType:   existing.SSEType,
+				KMSKeyARN: existing.KMSKeyARN,
+			}
+			if result.SSEType.IsUnknown() {
+				result.SSEType = types.StringNull()
+			}
+			if result.KMSKeyARN.IsUnknown() {
+				result.KMSKeyARN = types.StringNull()
+			}
 		}
-		if !vectorIndexEncryptionConfigured(model.EncryptionConfiguration) {
-			model.EncryptionConfiguration = nil
-			return
+	} else {
+		encryption := &vectorIndexEncryptionModel{
+			SSEType:   types.StringNull(),
+			KMSKeyARN: types.StringNull(),
 		}
-		if model.EncryptionConfiguration.SSEType.IsUnknown() {
-			model.EncryptionConfiguration.SSEType = types.StringNull()
+		if existing != nil {
+			encryption.SSEType = existing.SSEType
+			encryption.KMSKeyARN = existing.KMSKeyARN
 		}
-		if model.EncryptionConfiguration.KMSKeyARN.IsUnknown() {
-			model.EncryptionConfiguration.KMSKeyARN = types.StringNull()
+		if encryption.SSEType.IsUnknown() {
+			encryption.SSEType = types.StringNull()
 		}
-		return
+		if encryption.KMSKeyARN.IsUnknown() {
+			encryption.KMSKeyARN = types.StringNull()
+		}
+		if incoming.SSEType != "" {
+			encryption.SSEType = types.StringValue(incoming.SSEType)
+		}
+		if incoming.KMSKeyARN != "" {
+			encryption.KMSKeyARN = types.StringValue(incoming.KMSKeyARN)
+		}
+		result = encryption
 	}
 
-	encryption := &vectorIndexEncryptionModel{
-		SSEType:   types.StringNull(),
-		KMSKeyARN: types.StringNull(),
+	object, encodeDiags := vectorIndexEncryptionObject(result)
+	diags.Append(encodeDiags...)
+	if diags.HasError() {
+		return diags
 	}
-	if existing := model.EncryptionConfiguration; existing != nil {
-		encryption.SSEType = existing.SSEType
-		encryption.KMSKeyARN = existing.KMSKeyARN
-	}
-	if encryption.SSEType.IsUnknown() {
-		encryption.SSEType = types.StringNull()
-	}
-	if encryption.KMSKeyARN.IsUnknown() {
-		encryption.KMSKeyARN = types.StringNull()
-	}
-	if incoming.SSEType != "" {
-		encryption.SSEType = types.StringValue(incoming.SSEType)
-	}
-	if incoming.KMSKeyARN != "" {
-		encryption.KMSKeyARN = types.StringValue(incoming.KMSKeyARN)
-	}
-	model.EncryptionConfiguration = encryption
+	model.EncryptionConfiguration = object
+	return diags
 }
 
 func applyVectorIndex(ctx context.Context, model *vectorIndexModel, index rustfs.VectorIndex) diag.Diagnostics {
@@ -601,7 +774,7 @@ func applyVectorIndex(ctx context.Context, model *vectorIndexModel, index rustfs
 	if diags.HasError() {
 		return diags
 	}
-	applyVectorIndexEncryption(model, index.EncryptionConfiguration)
+	diags.Append(applyVectorIndexEncryption(model, index.EncryptionConfiguration)...)
 	return diags
 }
 

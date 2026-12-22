@@ -85,6 +85,9 @@ func readVectorBucketsDataSource(t *testing.T, server http.Handler) *datasource.
 func TestVectorBucketsDataSourceRead(t *testing.T) {
 	t.Run("paginates and sorts by name", func(t *testing.T) {
 		var bodies []map[string]any
+		// Payload shape captured from a live RustFS 1.1.0 ListVectorBuckets
+		// response: {"vectorBuckets":[{"vectorBucketName":...,"vectorBucketArn":...,
+		// "creationTime":<epoch seconds>}],"nextToken":...}.
 		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/rustfs/admin/v3/healthinfo" {
 				w.Header().Set("Content-Type", "application/json")
@@ -100,7 +103,7 @@ func TestVectorBucketsDataSourceRead(t *testing.T) {
 				_, _ = io.WriteString(w, `{"vectorBuckets":[{"vectorBucketName":"beta","vectorBucketArn":"arn:aws:s3vectors:us-east-1::bucket/beta","creationTime":1700000100}]}`)
 				return
 			}
-			_, _ = io.WriteString(w, `{"vectorBuckets":[{"vectorBucketName":"zeta","vectorBucketArn":"arn:aws:s3vectors:us-east-1::bucket/zeta","creationTime":1700000000},{"vectorBucketName":"alpha","vectorBucketArn":"arn:aws:s3vectors:us-east-1::bucket/alpha","creationTime":1700000050}],"nextToken":"page-2"}`)
+			_, _ = io.WriteString(w, `{"vectorBuckets":[{"vectorBucketName":"zeta","vectorBucketArn":"arn:aws:s3vectors:us-east-1::bucket/zeta","creationTime":1700000000},{"vectorBucketName":"alpha","vectorBucketArn":"arn:aws:s3vectors:us-east-1::bucket/alpha","creationTime":1700000050.5}],"nextToken":"page-2"}`)
 		})
 
 		resp := readVectorBucketsDataSource(t, handler)

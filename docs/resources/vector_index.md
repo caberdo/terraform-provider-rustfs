@@ -40,7 +40,7 @@ resource "rustfs_vector_index" "documents" {
   dimension       = 384
   distance_metric = "cosine"
 
-  metadata_configuration {
+  metadata_configuration = {
     non_filterable_metadata_keys = ["source_url"]
 
     text_search_configurations = [{
