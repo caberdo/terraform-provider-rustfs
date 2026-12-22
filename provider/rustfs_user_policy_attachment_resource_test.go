@@ -26,7 +26,9 @@ import (
 
 func TestAccUserPolicyAttachmentResource(t *testing.T) {
 	userName := fmt.Sprintf("tf-test-upa-%d", acctest.RandInt())
-	replacementUser := fmt.Sprintf("tf-test-upa-replacement-%d", acctest.RandInt())
+	// Keep the generated access key well under 43 characters: RustFS 1.1.0
+	// rejects 43-character base64url access keys as already in use.
+	replacementUser := fmt.Sprintf("tf-test-upa-repl-%d", acctest.RandInt())
 	policyName := fmt.Sprintf("accpolicy-%d", acctest.RandInt())
 	replacementPolicy := fmt.Sprintf("accpolicy-replacement-%d", acctest.RandInt())
 	resourceName := "rustfs_user_policy_attachment.test"
