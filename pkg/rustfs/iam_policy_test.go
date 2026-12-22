@@ -208,6 +208,47 @@ func TestGetPolicyStatementFields(t *testing.T) {
 	}
 }
 
+func TestGetPolicySortsConditionValues(t *testing.T) {
+	client := newTestPolicyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rustfs/admin/v3/info-canned-policy" {
+			t.Errorf("wrong path: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"policy_name": "tenant",
+			"policy": {
+				"Version": "2012-10-17",
+				"Statement": [
+					{
+						"Effect": "Allow",
+						"Action": ["s3:ListBucket"],
+						"Resource": ["arn:aws:s3:::app-data"],
+						"Condition": {
+							"StringLike": {"s3:prefix": ["home-assistant-pg/*", "alpha/", "home-assistant-pg/"]},
+							"StringEquals": {"s3:x-amz-acl": ["public-read", "private"]}
+						}
+					}
+				]
+			}
+		}`))
+	})
+
+	policy, err := client.ReadPolicy(context.Background(), "tenant")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(policy.Statement) != 1 {
+		t.Fatalf("expected 1 statement, got %d", len(policy.Statement))
+	}
+	want := PolicyCondition{
+		"StringLike":   {"s3:prefix": {"alpha/", "home-assistant-pg/", "home-assistant-pg/*"}},
+		"StringEquals": {"s3:x-amz-acl": {"private", "public-read"}},
+	}
+	if !reflect.DeepEqual(policy.Statement[0].Condition, want) {
+		t.Errorf("wrong condition: %v", policy.Statement[0].Condition)
+	}
+}
+
 func TestGetPolicyStringForm(t *testing.T) {
 	document := `{
 		"Version": "2012-10-17",
