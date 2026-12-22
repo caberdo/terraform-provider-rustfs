@@ -47,6 +47,85 @@ func testAccPreCheck(t *testing.T) {
 	}
 }
 
+var (
+	acceptanceServerVersionMu     sync.Mutex
+	acceptanceServerVersionLoaded bool
+	acceptanceServerVersion       rustfs.Version
+	acceptanceServerVersionRaw    string
+	acceptanceServerVersionErr    error
+)
+
+// resetAcceptanceServerVersionCache clears the process-wide server-version
+// cache so a unit test can exercise it deterministically.
+func resetAcceptanceServerVersionCache() {
+	acceptanceServerVersionMu.Lock()
+	defer acceptanceServerVersionMu.Unlock()
+	acceptanceServerVersionLoaded = false
+	acceptanceServerVersion = rustfs.Version{}
+	acceptanceServerVersionRaw = ""
+	acceptanceServerVersionErr = nil
+}
+
+// cachedAcceptanceServerVersion reads the server version once per test process.
+// A resolved answer (including an unparseable raw version) is cached; a failed
+// version read is not, so a transient transport or authorization failure can
+// recover on the next test instead of poisoning every later skip decision.
+func cachedAcceptanceServerVersion() (rustfs.Version, string, error) {
+	acceptanceServerVersionMu.Lock()
+	defer acceptanceServerVersionMu.Unlock()
+	if acceptanceServerVersionLoaded {
+		return acceptanceServerVersion, acceptanceServerVersionRaw, acceptanceServerVersionErr
+	}
+
+	client := testAccAdminClient()
+	version, raw, err := client.ServerVersion(context.Background())
+	if err == nil || raw != "" {
+		acceptanceServerVersionLoaded = true
+		acceptanceServerVersion = version
+		acceptanceServerVersionRaw = raw
+		acceptanceServerVersionErr = err
+	}
+	return version, raw, err
+}
+
+// acceptanceServerVersionSkipReason returns the skip message when want cannot
+// be satisfied, or "" when the server version is new enough. A failed read and
+// an unparseable reported version have distinct messages, and the raw version
+// is always quoted verbatim.
+func acceptanceServerVersionSkipReason(version rustfs.Version, raw string, err error, want rustfs.Version) string {
+	if err != nil {
+		if raw == "" {
+			return fmt.Sprintf(
+				"RustFS server version could not be determined: %v; this test requires RustFS %s or later",
+				err, want)
+		}
+		return fmt.Sprintf(
+			"RustFS server reported an unparseable version %q: %v; this test requires RustFS %s or later",
+			raw, err, want)
+	}
+	if !version.AtLeast(want) {
+		return fmt.Sprintf(
+			"RustFS server reports %s (%q); this test requires RustFS %s or later",
+			version, raw, want)
+	}
+	return ""
+}
+
+// testAccSkipUnlessServerVersion skips the calling acceptance test unless the
+// server under test reports want or newer. The version is read once per test
+// process and cached concurrency-safely; a server that cannot report a parseable
+// version skips with the raw value quoted rather than failing every older-server
+// matrix cell.
+func testAccSkipUnlessServerVersion(t *testing.T, want rustfs.Version) {
+	t.Helper()
+	testAccPreCheck(t)
+
+	version, raw, err := cachedAcceptanceServerVersion()
+	if reason := acceptanceServerVersionSkipReason(version, raw, err, want); reason != "" {
+		t.Skip(reason)
+	}
+}
+
 func testAccProviderConfig() string {
 	return `provider "rustfs" {
   endpoint   = "` + os.Getenv("RUSTFS_ENDPOINT") + `"

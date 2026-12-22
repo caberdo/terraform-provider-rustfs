@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -626,9 +627,38 @@ func healthInfoBody(region string) string {
 	return fmt.Sprintf(`{"region":%q}`, region)
 }
 
+func TestParseServerRegions(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		raw  string
+		want []string
+	}{
+		{name: "empty", raw: "", want: nil},
+		{name: "single entry", raw: "eu-west-1", want: []string{"eu-west-1"}},
+		{name: "multiple entries", raw: "eu-west-1,us-east-1", want: []string{"eu-west-1", "us-east-1"}},
+		{name: "whitespace and trailing comma", raw: " eu-west-1 , us-east-1 , ", want: []string{"eu-west-1", "us-east-1"}},
+		{name: "only separators", raw: " , ,, ", want: nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseServerRegions(tc.raw)
+			if len(tc.want) == 0 {
+				if len(got) != 0 {
+					t.Errorf("parseServerRegions(%q) = %v, want empty", tc.raw, got)
+				}
+				return
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("parseServerRegions(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestBucketResourceLocationConstraint covers the create-time comparison of
-// location_constraint with the region the server reports. RustFS 1.0.5 rejects a
-// mismatch itself with InvalidLocationConstraint, so the provider refuses it
+// location_constraint with the region the server reports. RustFS 1.0.5 rejects
+// a mismatch itself with InvalidLocationConstraint, so the provider refuses it
 // first, before CreateBucket is sent, and names the accepted values.
 func TestBucketResourceLocationConstraint(t *testing.T) {
 	t.Parallel()
@@ -794,6 +824,100 @@ func TestBucketResourceLocationConstraint(t *testing.T) {
 		if !strings.Contains(resp.Diagnostics[0].Summary(), "Could not read the RustFS region") {
 			t.Errorf("warning summary = %q", resp.Diagnostics[0].Summary())
 		}
+		recorder.assertRequest(t, "PUT")
+	})
+
+	t.Run("a non-first multi-region entry creates the bucket", func(t *testing.T) {
+		client, recorder := routedClient(t, createRoutes(infoRoute(serverInfoBody("eu-west-1, us-east-1,")))...)
+		h := newCRUDHarness(t, NewBucketResource(), client)
+
+		resp := h.create(plan("us-east-1"))
+
+		requireNoDiagnostics(t, resp.Diagnostics)
+		recorder.assertRequest(t, "PUT")
+	})
+
+	t.Run("the EU alias is accepted when any multi-region entry is eu-west-1", func(t *testing.T) {
+		client, recorder := routedClient(t, createRoutes(infoRoute(serverInfoBody(" us-east-1 , eu-west-1 , ")))...)
+		h := newCRUDHarness(t, NewBucketResource(), client)
+
+		resp := h.create(plan("EU"))
+
+		requireNoDiagnostics(t, resp.Diagnostics)
+		recorder.assertRequest(t, "PUT")
+	})
+
+	t.Run("a multi-region mismatch lists every accepted value and sends no create", func(t *testing.T) {
+		client, recorder := routedClient(t, createRoutes(infoRoute(serverInfoBody("eu-west-1, us-west-2")))...)
+		h := newCRUDHarness(t, NewBucketResource(), client)
+		mismatch := plan("ap-south-1")
+
+		resp := h.create(mismatch)
+
+		assertErrorDiagnostic(t, resp.Diagnostics,
+			"Invalid location_constraint for bucket tf-test", `"eu-west-1"`)
+		detail := resp.Diagnostics[0].Detail()
+		for _, want := range []string{`"us-west-2"`, "EU", `"ap-south-1"`, "omit create_bucket_configuration"} {
+			if !strings.Contains(detail, want) {
+				t.Errorf("diagnostic detail %q does not mention %q", detail, want)
+			}
+		}
+		recorder.assertNoRequest(t, "PUT")
+		h.assertNoPartialState(resp, mismatch)
+	})
+
+	t.Run("EU stays rejected when no multi-region entry is eu-west-1", func(t *testing.T) {
+		client, recorder := routedClient(t, createRoutes(infoRoute(serverInfoBody("us-east-1, ap-south-1")))...)
+		h := newCRUDHarness(t, NewBucketResource(), client)
+		rejected := plan("EU")
+
+		resp := h.create(rejected)
+
+		assertErrorDiagnostic(t, resp.Diagnostics,
+			"Invalid location_constraint for bucket tf-test", `"us-east-1"`)
+		detail := resp.Diagnostics[0].Detail()
+		if !strings.Contains(detail, `"ap-south-1"`) {
+			t.Errorf("diagnostic detail %q does not list the second configured region", detail)
+		}
+		for _, want := range []string{`, EU`, `EU,`} {
+			if strings.Contains(detail, want) {
+				t.Errorf("diagnostic detail %q offers the EU alias without an eu-west-1 entry", detail)
+			}
+		}
+		recorder.assertNoRequest(t, "PUT")
+	})
+
+	t.Run("separator-only region values skip the check", func(t *testing.T) {
+		client, recorder := routedClient(t, createRoutes(infoRoute(serverInfoBody(" , ,, ")))...)
+		h := newCRUDHarness(t, NewBucketResource(), client)
+
+		resp := h.create(plan("ap-south-1"))
+
+		requireNoDiagnostics(t, resp.Diagnostics)
+		recorder.assertRequest(t, "PUT")
+	})
+
+	t.Run("a failed info read falls back to a multi-region healthinfo", func(t *testing.T) {
+		client, recorder := routedClient(t, createRoutes(
+			requestRoute{
+				method:       http.MethodGet,
+				pathContains: "/admin/v3/info",
+				status:       http.StatusNotFound,
+				body:         s3ErrorXML("NotFound", "no info route"),
+			},
+			requestRoute{
+				method:       http.MethodGet,
+				pathContains: "/admin/v3/healthinfo",
+				status:       http.StatusOK,
+				body:         healthInfoBody("eu-west-1, us-east-1"),
+			},
+		)...)
+		h := newCRUDHarness(t, NewBucketResource(), client)
+
+		resp := h.create(plan("us-east-1"))
+
+		requireNoDiagnostics(t, resp.Diagnostics)
+		recorder.assertRequest(t, "/admin/v3/healthinfo")
 		recorder.assertRequest(t, "PUT")
 	})
 }

@@ -6,7 +6,9 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -59,10 +61,12 @@ func TestSiteReplicationResourceSchema(t *testing.T) {
 // takes a single PeerInfo with a singular `endpoint`.
 
 const (
-	siteReplicationAddPath    = "/rustfs/admin/v3/site-replication/add"
-	siteReplicationEditPath   = "/rustfs/admin/v3/site-replication/edit"
-	siteReplicationRemovePath = "/rustfs/admin/v3/site-replication/remove"
-	siteReplicationInfoPath   = "/rustfs/admin/v3/site-replication/info"
+	siteReplicationAddPath                  = "/rustfs/admin/v3/site-replication/add"
+	siteReplicationEditPath                 = "/rustfs/admin/v3/site-replication/edit"
+	siteReplicationRemovePath               = "/rustfs/admin/v3/site-replication/remove"
+	siteReplicationRemoveV2Path             = "/rustfs/admin/v3/site-replication/remove-v2"
+	siteReplicationRemoveV2CapabilitiesPath = "/rustfs/admin/v3/site-replication/remove-v2/capabilities"
+	siteReplicationInfoPath                 = "/rustfs/admin/v3/site-replication/info"
 
 	mockSiteReplicationPeerEndpoint = "http://rustfs-peer:9000"
 )
@@ -287,7 +291,27 @@ func TestSiteReplicationResourceDelete(t *testing.T) {
 	ctx := context.Background()
 	r := NewSiteReplicationResource().(*SiteReplicationResource)
 	sch := resourceSchemaOf(t, r)
-	srv, recorder := newRecorderServer(t, http.StatusOK, "")
+
+	var requests, bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, _ := io.ReadAll(req.Body)
+		requests = append(requests, req.Method+" "+req.URL.Path)
+		switch {
+		case req.Method == http.MethodGet && req.URL.Path == siteReplicationRemoveV2CapabilitiesPath:
+			_, _ = io.WriteString(w, `{"contractVersion":2,"durableCleanup":true}`)
+		case req.Method == http.MethodPut && req.URL.Path == siteReplicationRemoveV2Path:
+			bodies = append(bodies, string(body))
+			if strings.Contains(string(body), `"mode":"dry-run"`) {
+				_, _ = io.WriteString(w, `{"contractVersion":2,"operationId":"op-1","status":"planned","preflightToken":"tok-1"}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"contractVersion":2,"operationId":"op-1","status":"success","preflightToken":"tok-1","errors":[]}`)
+		default:
+			t.Errorf("unexpected delete request: %s %s", req.Method, req.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	t.Cleanup(srv.Close)
 	r.client = newUnitAllClient(srv)
 
 	state := siteReplicationPlan(mockSiteReplicationPeerEndpoint, siteReplicationSecret, types.BoolValue(false))
@@ -295,31 +319,79 @@ func TestSiteReplicationResourceDelete(t *testing.T) {
 	r.Delete(ctx, frameworkresource.DeleteRequest{State: resourceState(t, sch, state)}, resp)
 	requireNoDiagnostics(t, resp.Diagnostics)
 
-	request := recorder.only(t)
-	if request.Method != http.MethodPut || request.Path != siteReplicationRemovePath {
-		t.Fatalf("delete sent %s %s, want PUT %s", request.Method, request.Path, siteReplicationRemovePath)
+	wantRequests := []string{
+		"GET " + siteReplicationRemoveV2CapabilitiesPath,
+		"PUT " + siteReplicationRemoveV2Path,
+		"PUT " + siteReplicationRemoveV2Path,
 	}
-	var removed struct {
-		Sites []string `json:"sites"`
+	if strings.Join(requests, "|") != strings.Join(wantRequests, "|") {
+		t.Fatalf("requests = %v, want %v", requests, wantRequests)
 	}
-	if err := json.Unmarshal(request.Body, &removed); err != nil {
-		t.Fatalf("delete body is not JSON: %v", err)
+	if len(bodies) != 2 {
+		t.Fatalf("remove-v2 bodies = %d, want dry-run + execute", len(bodies))
 	}
-	if len(removed.Sites) != 1 || removed.Sites[0] != "tf-acc-peer" {
-		t.Errorf("delete body sites = %v, want [tf-acc-peer]", removed.Sites)
+	var dryRun, execute struct {
+		Mode           string   `json:"mode"`
+		Sites          []string `json:"sites"`
+		OperationID    string   `json:"operationId"`
+		PreflightToken string   `json:"preflightToken"`
+	}
+	if err := json.Unmarshal([]byte(bodies[0]), &dryRun); err != nil {
+		t.Fatalf("dry-run body is not JSON: %v", err)
+	}
+	if dryRun.Mode != "dry-run" || len(dryRun.Sites) != 1 || dryRun.Sites[0] != "tf-acc-peer" {
+		t.Errorf("dry-run body = %+v", dryRun)
+	}
+	if err := json.Unmarshal([]byte(bodies[1]), &execute); err != nil {
+		t.Fatalf("execute body is not JSON: %v", err)
+	}
+	if execute.Mode != "execute" || len(execute.Sites) != 1 || execute.Sites[0] != "tf-acc-peer" ||
+		execute.OperationID != "op-1" || execute.PreflightToken != "tok-1" {
+		t.Errorf("execute body = %+v", execute)
+	}
+}
+
+func TestSiteReplicationResourceDeleteLegacyFallback(t *testing.T) {
+	ctx := context.Background()
+	r := NewSiteReplicationResource().(*SiteReplicationResource)
+	sch := resourceSchemaOf(t, r)
+	client, recorder := routedClient(t,
+		requestRoute{
+			method:       http.MethodGet,
+			pathContains: siteReplicationRemoveV2CapabilitiesPath,
+			status:       http.StatusNotFound,
+			body:         s3ErrorXML("NotFound", "missing"),
+		},
+		requestRoute{
+			method: http.MethodPut,
+			status: http.StatusOK,
+			body:   "",
+		},
+	)
+	r.client = client
+
+	state := siteReplicationPlan(mockSiteReplicationPeerEndpoint, siteReplicationSecret, types.BoolValue(false))
+	resp := &frameworkresource.DeleteResponse{State: resourceState(t, sch, state)}
+	r.Delete(ctx, frameworkresource.DeleteRequest{State: resourceState(t, sch, state)}, resp)
+	requireNoDiagnostics(t, resp.Diagnostics)
+
+	want := []string{"GET " + siteReplicationRemoveV2CapabilitiesPath, "PUT " + siteReplicationRemovePath}
+	if got := recorder.snapshot(); strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("requests = %v, want %v", got, want)
 	}
 }
 
 func TestSiteReplicationResourceDeleteError(t *testing.T) {
 	r := NewSiteReplicationResource().(*SiteReplicationResource)
 	sch := resourceSchemaOf(t, r)
-	srv, _ := newRecorderServer(t, http.StatusInternalServerError, internalErrorBody)
+	srv, _ := newRecorderServer(t, http.StatusForbidden, s3ErrorXML("AccessDenied", "nope"))
 	r.client = newUnitAllClient(srv)
 
 	state := siteReplicationPlan(mockSiteReplicationPeerEndpoint, siteReplicationSecret, types.BoolValue(false))
 	resp := &frameworkresource.DeleteResponse{State: resourceState(t, sch, state)}
 	r.Delete(context.Background(), frameworkresource.DeleteRequest{State: resourceState(t, sch, state)}, resp)
-	assertDiagnosticSummary(t, resp.Diagnostics, "Error deleting site replication")
+	assertErrorDiagnostic(t, resp.Diagnostics, "Error deleting site replication", "Could not delete site replication: ")
+	assertDiagnosticDetail(t, resp.Diagnostics, "AccessDenied")
 }
 
 func TestSiteReplicationResourceImportState(t *testing.T) {
@@ -417,23 +489,51 @@ func TestSiteReplicationResourceLifecyclePaths(t *testing.T) {
 		wantDetail  string
 	}{
 		{
-			// Probed live: site-replication/remove for an unknown site answers
-			// 400 InvalidRequest "none of the requested sites are configured",
-			// so destroying a peer that is already gone is a no-op.
-			name:   "already removed peer is not an error",
-			routes: []requestRoute{{status: http.StatusBadRequest, body: s3ErrorXML("InvalidRequest", "none of the requested sites are configured")}},
+			// Probed live on 1.0.x: site-replication/remove for an unknown site
+			// answers 400 InvalidRequest "none of the requested sites are
+			// configured", so destroying a peer that is already gone is a
+			// no-op. The 1.0.x capability probe misses and falls back to it.
+			name: "already removed peer is not an error",
+			routes: []requestRoute{
+				{method: http.MethodGet, pathContains: siteReplicationRemoveV2CapabilitiesPath, status: http.StatusNotFound, body: s3ErrorXML("NotFound", "missing")},
+				{method: http.MethodPut, pathContains: siteReplicationRemovePath, status: http.StatusBadRequest, body: s3ErrorXML("InvalidRequest", "none of the requested sites are configured")},
+			},
 		},
 		{
 			// Same code, different message: the matcher must not swallow an
 			// unrelated InvalidRequest.
-			name:        "unrelated InvalidRequest is still reported",
-			routes:      []requestRoute{{status: http.StatusBadRequest, body: s3ErrorXML("InvalidRequest", "failed to reach peer site")}},
+			name: "unrelated InvalidRequest is still reported",
+			routes: []requestRoute{
+				{method: http.MethodGet, pathContains: siteReplicationRemoveV2CapabilitiesPath, status: http.StatusNotFound, body: s3ErrorXML("NotFound", "missing")},
+				{method: http.MethodPut, pathContains: siteReplicationRemovePath, status: http.StatusBadRequest, body: s3ErrorXML("InvalidRequest", "failed to reach peer site")},
+			},
 			wantSummary: "Error deleting site replication",
 			wantDetail:  "Could not delete site replication: ",
 		},
 		{
-			name:        "real server error is reported",
-			routes:      []requestRoute{{status: http.StatusInternalServerError, body: s3ErrorXML("InternalError", "remove exploded")}},
+			name: "real server error is reported",
+			routes: []requestRoute{
+				{method: http.MethodGet, pathContains: siteReplicationRemoveV2CapabilitiesPath, status: http.StatusNotFound, body: s3ErrorXML("NotFound", "missing")},
+				{method: http.MethodPut, pathContains: siteReplicationRemovePath, status: http.StatusInternalServerError, body: s3ErrorXML("InternalError", "remove exploded")},
+			},
+			wantSummary: "Error deleting site replication",
+			wantDetail:  "Could not delete site replication: ",
+		},
+		{
+			// The capability probe is the first request; an auth failure there
+			// must surface instead of falling back to the legacy route.
+			name: "capability probe authorization failure is reported",
+			routes: []requestRoute{
+				{method: http.MethodGet, pathContains: siteReplicationRemoveV2CapabilitiesPath, status: http.StatusForbidden, body: s3ErrorXML("AccessDenied", "probe denied")},
+			},
+			wantSummary: "Error deleting site replication",
+			wantDetail:  "Could not delete site replication: ",
+		},
+		{
+			name: "malformed capabilities are reported",
+			routes: []requestRoute{
+				{method: http.MethodGet, pathContains: siteReplicationRemoveV2CapabilitiesPath, status: http.StatusOK, body: `not-json`},
+			},
 			wantSummary: "Error deleting site replication",
 			wantDetail:  "Could not delete site replication: ",
 		},
@@ -451,6 +551,12 @@ func TestSiteReplicationResourceLifecyclePaths(t *testing.T) {
 				return
 			}
 			assertErrorDiagnostic(t, resp.Diagnostics, tc.wantSummary, tc.wantDetail)
+			if strings.Contains(tc.name, "authorization") {
+				assertDiagnosticDetail(t, resp.Diagnostics, "AccessDenied")
+			}
+			if strings.Contains(tc.name, "malformed") {
+				assertDiagnosticDetail(t, resp.Diagnostics, "decode site replication remove-v2 capabilities")
+			}
 		})
 	}
 

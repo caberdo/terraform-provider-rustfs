@@ -58,6 +58,17 @@ func TestGetRuntimeCapabilitiesDecodeError(t *testing.T) {
 	}
 }
 
+func TestGetRuntimeCapabilitiesInvalidJSON(t *testing.T) {
+	client := newTestAdminServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{not-json`))
+	})
+
+	_, err := client.GetRuntimeCapabilities(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "decode runtime capabilities") {
+		t.Fatalf("expected a decode error, got %v", err)
+	}
+}
+
 func TestGetRuntimeCapabilitiesRequiresContract(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -227,5 +238,40 @@ func TestV4UnexpectedErrorStaysPlain(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "boom") {
 		t.Errorf("error %q does not carry the server payload", err)
+	}
+}
+
+// TestV4OpaqueEndpointsPropagateErrors proves every opaque v4 reader returns
+// the admin request error instead of an empty payload.
+func TestV4OpaqueEndpointsPropagateErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		call func(*rustfs.RustfsAdmin) (string, error)
+	}{
+		{"plugin catalog", func(c *rustfs.RustfsAdmin) (string, error) { return c.GetPluginCatalog(context.Background()) }},
+		{"plugin instances", func(c *rustfs.RustfsAdmin) (string, error) { return c.ListPluginInstances(context.Background()) }},
+		{"extension catalog", func(c *rustfs.RustfsAdmin) (string, error) { return c.GetExtensionCatalog(context.Background()) }},
+		{"extension instances", func(c *rustfs.RustfsAdmin) (string, error) { return c.ListExtensionInstances(context.Background()) }},
+		{"cluster snapshot", func(c *rustfs.RustfsAdmin) (string, error) { return c.GetClusterSnapshot(context.Background()) }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := newTestAdminServer(t, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`<Error><Code>InternalError</Code><Message>boom</Message></Error>`))
+			})
+
+			got, err := tt.call(client)
+			if got != "" {
+				t.Errorf("body = %q, want empty on error", got)
+			}
+			if err == nil || !strings.Contains(err.Error(), "boom") {
+				t.Fatalf("error = %v, want the server error", err)
+			}
+			if rustfs.IsUnsupportedFeature(err) {
+				t.Errorf("a 500 must not be classified as a capability gap: %v", err)
+			}
+		})
 	}
 }

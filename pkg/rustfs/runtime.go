@@ -64,23 +64,47 @@ type RuntimeCapabilities struct {
 	RawJSON string `json:"-"`
 }
 
-// adminV4Get issues one GET against the v4 admin namespace and returns the
-// body. A 511/501 answer is converted into an *UnsupportedFeatureError naming
-// the route, the API version and the server version.
-func (c *RustfsAdmin) adminV4Get(ctx context.Context, relPath string, feature Feature) ([]byte, error) {
+// adminV4Request issues one request against the v4 admin namespace and returns
+// the status, response headers and body. Caller headers such as If-Match or
+// If-None-Match are attached before signing. A 501/511 answer (or a bare
+// unimplemented route) is converted into an *UnsupportedFeatureError naming the
+// route, the API version and the server version; structured semantic error
+// codes remain *APIError so a missing object is not mistaken for a capability
+// gap. Mutations are not retried unless retryableRequest allows them.
+func (c *RustfsAdmin) adminV4Request(ctx context.Context, method, relPath string, body []byte, headers http.Header, feature Feature) (int, http.Header, []byte, error) {
 	reqData := RequestData{
-		Method:  http.MethodGet,
-		RelPath: relPath,
-		Version: adminVersionV4,
+		Method:        method,
+		RelPath:       relPath,
+		Version:       adminVersionV4,
+		Content:       body,
+		CustomHeaders: headers,
 	}
 
 	resp, err := c.doRequest(ctx, reqData)
 	if err != nil {
-		return nil, c.featureError(ctx, err, feature)
+		status := 0
+		var responseHeaders http.Header
+		if resp != nil {
+			status = resp.StatusCode
+			responseHeaders = resp.Header.Clone()
+		}
+		return status, responseHeaders, nil, c.featureErrorPreservingCode(ctx, err, feature)
 	}
 	defer drainClose(resp)
 
-	return io.ReadAll(resp.Body)
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return resp.StatusCode, resp.Header.Clone(), nil, err
+	}
+	return resp.StatusCode, resp.Header.Clone(), data, nil
+}
+
+// adminV4Get issues one GET against the v4 admin namespace and returns the
+// body. A 511/501 answer is converted into an *UnsupportedFeatureError naming
+// the route, the API version and the server version.
+func (c *RustfsAdmin) adminV4Get(ctx context.Context, relPath string, feature Feature) ([]byte, error) {
+	_, _, body, err := c.adminV4Request(ctx, http.MethodGet, relPath, nil, nil, feature)
+	return body, err
 }
 
 // GetRuntimeCapabilities reads GET /v4/runtime/capabilities, including the

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -635,5 +636,42 @@ func TestServerVersionMissingVersion(t *testing.T) {
 	_, _, err := client.ServerVersion(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "did not report a version") {
 		t.Fatalf("expected a missing-version error, got %v", err)
+	}
+}
+
+// TestServerVersionNilCacheFallsBackToFetches proves a zero-value client
+// without an initialized cache still reads the server version and does not
+// silently cache the result on the missing pointer.
+func TestServerVersionNilCacheFallsBackToFetches(t *testing.T) {
+	var calls atomic.Int32
+	client := newHandlerAdminClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_, _ = io.WriteString(w, `{"version":"refs/tags/1.1.0"}`)
+	})
+	client.versionCache = nil
+
+	for i := 0; i < 2; i++ {
+		version, raw, err := client.ServerVersion(context.Background())
+		if err != nil {
+			t.Fatalf("call %d: %v", i, err)
+		}
+		if raw != "refs/tags/1.1.0" || version.String() != "1.1.0" {
+			t.Errorf("call %d: version=%s raw=%q", i, version, raw)
+		}
+	}
+	if calls.Load() != 2 {
+		t.Errorf("healthinfo requests = %d, want 2 without a cache", calls.Load())
+	}
+}
+
+// TestFeatureErrorNilErrorIsNoOp proves the helper does not fabricate a
+// capability error or fetch the server version when no request error exists.
+func TestFeatureErrorNilErrorIsNoOp(t *testing.T) {
+	client := newHandlerAdminClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("featureError with nil error must not issue a request")
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	if err := client.featureError(context.Background(), nil, FeatureRuntimeCapabilities); err != nil {
+		t.Fatalf("featureError(nil) = %v, want nil", err)
 	}
 }
