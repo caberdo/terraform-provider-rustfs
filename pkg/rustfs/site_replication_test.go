@@ -637,6 +637,18 @@ func TestRemovePeerV2ExecuteFailureDoesNotFallBack(t *testing.T) {
 				`"pendingPeers":["dep-peer"],"localCleanupComplete":true,"errors":["peer b failed"]}`,
 			wantDetail: "peer b failed",
 		},
+		{
+			name:       "failed without detail",
+			status:     http.StatusOK,
+			body:       `{"contractVersion":2,"operationId":"op-1","status":"failed","preflightToken":"tok-1"}`,
+			wantDetail: "no error detail",
+		},
+		{
+			name:       "malformed execute response",
+			status:     http.StatusOK,
+			body:       `{not-json`,
+			wantDetail: "decode site replication remove-v2 response",
+		},
 	}
 
 	for _, tc := range cases {
@@ -999,6 +1011,20 @@ func TestSiteReplicationStatusUnsupported(t *testing.T) {
 	}
 }
 
+func TestSiteReplicationStatusDecodeError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{not-json`))
+	}))
+	defer server.Close()
+	c := testSiteReplicationClient(server)
+
+	_, err := c.SiteReplicationStatus(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "decode site replication status") {
+		t.Fatalf("error = %v, want a decode error", err)
+	}
+}
+
 // siteReplicationMetaInfoReply carries the full SRInfo document with one
 // bucket, one policy, two users, one group, one mapping of each kind and one
 // ILM expiry rule.
@@ -1078,6 +1104,20 @@ func TestSiteReplicationMetaInfoError(t *testing.T) {
 	_, err := c.SiteReplicationMetaInfo(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "access denied") {
 		t.Fatalf("error = %v, want the server message", err)
+	}
+}
+
+func TestSiteReplicationMetaInfoDecodeError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{not-json`))
+	}))
+	defer server.Close()
+	c := testSiteReplicationClient(server)
+
+	_, err := c.SiteReplicationMetaInfo(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "decode site replication metainfo") {
+		t.Fatalf("error = %v, want a decode error", err)
 	}
 }
 

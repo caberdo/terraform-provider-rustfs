@@ -212,3 +212,34 @@ func TestAdminV4RequestMutationIsNotRetried(t *testing.T) {
 		t.Errorf("mutation attempts = %d, want 1 (not retried)", attempts.Load())
 	}
 }
+
+func TestAdminV4RequestBodyReadErrorKeepsStatusAndHeaders(t *testing.T) {
+	client := New(&RustfsAdminConfig{
+		AccessKey:    "admin",
+		AccessSecret: "secret",
+		Endpoint:     "example.invalid:9000",
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"X-Marker": {"seen"}},
+				Body:       errReadCloser{},
+			}, nil
+		})},
+	})
+
+	status, headers, body, err := client.adminV4Request(
+		context.Background(), http.MethodGet, "runtime/capabilities", nil, nil, FeatureRuntimeCapabilities,
+	)
+	if err == nil || !strings.Contains(err.Error(), "transport read failed") {
+		t.Fatalf("error = %v, want the body read error", err)
+	}
+	if status != http.StatusOK {
+		t.Errorf("status = %d, want 200", status)
+	}
+	if headers.Get("X-Marker") != "seen" {
+		t.Errorf("headers = %v, want X-Marker", headers)
+	}
+	if body != nil {
+		t.Errorf("body = %q, want nil on read error", body)
+	}
+}
