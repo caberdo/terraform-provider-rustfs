@@ -73,6 +73,10 @@ var goldenResourceTypeNames = []string{
 	"rustfs_token_revocation",
 	"rustfs_user",
 	"rustfs_user_policy_attachment",
+	"rustfs_vector_bucket",
+	"rustfs_vector_bucket_policy",
+	"rustfs_vector_bucket_tags",
+	"rustfs_vector_index",
 }
 
 // goldenDataSourceTypeNames is every data source the provider must register.
@@ -123,6 +127,8 @@ var goldenDataSourceTypeNames = []string{
 	"rustfs_tls_certificate_state",
 	"rustfs_user_mfa",
 	"rustfs_users",
+	"rustfs_vector_buckets",
+	"rustfs_vector_indexes",
 }
 
 func TestRegisteredResourcesMatchGolden(t *testing.T) {
