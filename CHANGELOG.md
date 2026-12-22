@@ -1,5 +1,48 @@
 ## Unreleased
 
+## [0.13.0] - 2026-12-22
+
+FEATURES:
+- `rustfs_bucket_durability` now accepts `mode = "file-sync"` on RustFS 1.1.0
+  and later. Applying `file-sync` to an older server fails with a version-aware
+  diagnostic naming the server version before the durability route is called;
+  `strict`, `relaxed` and `none` keep their existing behaviour.
+- `rustfs_site_replication` now removes peers through the RustFS 1.1.0 durable
+  remove-v2 flow: it probes capabilities, runs a dry-run for the requested site
+  list, and executes with the returned operation id and preflight token. Servers
+  that do not advertise remove-v2 (1.0.x) keep using the legacy remove route;
+  after a successful dry-run the provider never falls back to legacy removal,
+  and unexpected capability-probe errors are reported instead of being hidden by
+  a fallback.
+- Add S3 Vectors support for RustFS 1.1.0 and later: `rustfs_vector_bucket`,
+  `rustfs_vector_bucket_policy`, `rustfs_vector_bucket_tags`, `rustfs_vector_index`,
+  `rustfs_vector_buckets` and `rustfs_vector_indexes`. Calls are signed with the
+  `s3vectors` service in the deployment region (default `us-east-1`, overridable
+  with `RUSTFS_REGION`) and gated on RustFS 1.1.0, so older servers fail with a
+  version-aware diagnostic before any request is sent. Index attributes are
+  immutable (every configurable attribute carries `RequiresReplace`) and import
+  uses `<vector_bucket>/<index_name>`; vector buckets import by name. The vector
+  bucket policy rejects malformed JSON at plan time and surfaces RustFS's 20 KiB
+  and wildcard-principal limits verbatim. The existing `rustfs_table_bucket`
+  resource is unchanged.
+
+BUG FIXES:
+- `rustfs_bucket` now accepts any region in a comma-separated RustFS 1.1.0
+  `RUSTFS_REGION` list for `create_bucket_configuration.location_constraint`,
+  including the `EU` alias whenever `eu-west-1` is one of the configured entries.
+  A mismatch fails before `CreateBucket` is sent and lists every accepted region
+  and alias.
+- `rustfs_policy` now sorts IAM condition values returned by RustFS before storing them in state. Condition values such as `s3:prefix` are order-insensitive, so this prevents perpetual in-place update plans when the server returns them in a different order.
+
+CHORES:
+- The provider can now sign non-admin service requests with their own SigV4
+  service and signing region (default `us-east-1`, never the admin
+  `us-east-01` scope), caches the RustFS server version reported by
+  `/rustfs/admin/v3/healthinfo` for proactive capability gating, and adds the
+  shared v4 admin request helper and RustFS 1.1.0 acceptance version gate. This
+  foundation is internal plumbing for the RustFS 1.1.0 surfaces; existing
+  Terraform types, attributes and admin request behaviour are unchanged.
+
 ## [0.12.0] - 2026-12-20
 
 FEATURES:
