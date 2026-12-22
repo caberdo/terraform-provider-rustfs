@@ -6,8 +6,24 @@ package rustfs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 )
+
+// FeatureNotificationTargetDelete is the canonical notification target delete
+// (DELETE /rustfs/admin/v3/target/{target_type}/{target_name}). RustFS 1.1.0
+// added the route; older servers only expose the legacy .../reset alias, and
+// the provider falls back to it when this feature is unavailable.
+const FeatureNotificationTargetDelete Feature = "notification target delete"
+
+func init() {
+	registerFeature(FeatureNotificationTargetDelete, featureSpec{
+		route:      "DELETE /rustfs/admin/v3/target/{target_type}/{target_name}",
+		minVersion: &Version{Major: 1, Minor: 1, Patch: 0, Raw: "1.1.0"},
+	})
+}
 
 // NotificationTarget describes an event-notification target as returned by the
 // admin list endpoint. Like audit targets, the list response does not echo the
@@ -79,12 +95,39 @@ func (c *RustfsAdmin) SetNotificationTarget(ctx context.Context, targetType, tar
 	return nil
 }
 
-// ResetNotificationTarget removes an event-notification target, reverting it to
-// the server default (the admin API exposes no plain delete for targets).
+// ResetNotificationTarget removes an event-notification target, reverting it
+// to the server default.
+//
+// RustFS 1.1.0 serves the canonical DELETE target/{type}/{name} route and keeps
+// .../reset as an alias to the same handler. On 1.0.x only the legacy reset
+// route exists, so the provider sends the canonical delete when the cached
+// server version confirms 1.1.0 or later and falls back to .../reset when it
+// does not (including when the version cannot be determined). A missing target
+// is answered 200 by both spellings; a structured missing-target NotFound from
+// the canonical route is also treated as success so destroy stays idempotent.
 func (c *RustfsAdmin) ResetNotificationTarget(ctx context.Context, targetType, targetName string) error {
+	relPath := fmt.Sprintf("target/%s/%s", url.PathEscape(targetType), url.PathEscape(targetName))
+
+	if c.FeatureAvailable(ctx, FeatureNotificationTargetDelete) {
+		resp, err := c.doRequest(ctx, RequestData{Method: http.MethodDelete, RelPath: relPath})
+		if err == nil {
+			defer drainClose(resp)
+			return nil
+		}
+		mapped := c.featureErrorPreservingCode(ctx, err, FeatureNotificationTargetDelete)
+		if !IsUnsupportedFeature(mapped) {
+			if isNotificationTargetNotFound(mapped) {
+				return nil
+			}
+			return mapped
+		}
+		// An unconfirmed route (unknown server version that answers 404/501)
+		// falls back to the legacy alias, which is safe on every release.
+	}
+
 	reqData := RequestData{
-		Method:  "DELETE",
-		RelPath: fmt.Sprintf("target/%s/%s/reset", targetType, targetName),
+		Method:  http.MethodDelete,
+		RelPath: relPath + "/reset",
 	}
 	resp, err := c.doRequest(ctx, reqData)
 	if err != nil {
@@ -92,4 +135,20 @@ func (c *RustfsAdmin) ResetNotificationTarget(ctx context.Context, targetType, t
 	}
 	defer drainClose(resp)
 	return nil
+}
+
+// isNotificationTargetNotFound reports whether err is the canonical delete's
+// structured "target does not exist" answer. The canonical route is only
+// probed after the 1.1.0 feature gate passes, so a 404 with one of the server's
+// missing-target codes still means the destroy goal state is reached.
+func isNotificationTargetNotFound(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound {
+		return false
+	}
+	switch apiErr.Code {
+	case "NoSuchTarget", "TargetNotFound", "NoSuchNotificationTarget", "XMinioAdminNoSuchTarget", "NoSuchKey", "NotFound":
+		return true
+	}
+	return false
 }

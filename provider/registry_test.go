@@ -61,6 +61,7 @@ var goldenResourceTypeNames = []string{
 	"rustfs_quota",
 	"rustfs_rebalance",
 	"rustfs_remote_target",
+	"rustfs_replication_metadata_repair",
 	"rustfs_scanner_cycle_state_reset",
 	"rustfs_scanner_usage_state_reset",
 	"rustfs_serviceaccount",
@@ -69,6 +70,7 @@ var goldenResourceTypeNames = []string{
 	"rustfs_site_replication_resync",
 	"rustfs_table_bucket",
 	"rustfs_tier",
+	"rustfs_tier_mutation_cancel",
 	"rustfs_tls_certificate",
 	"rustfs_token_revocation",
 	"rustfs_user",
@@ -77,6 +79,7 @@ var goldenResourceTypeNames = []string{
 
 // goldenDataSourceTypeNames is every data source the provider must register.
 var goldenDataSourceTypeNames = []string{
+	"rustfs_account_permissions",
 	"rustfs_batch_jobs",
 	"rustfs_bucket",
 	"rustfs_bucket_metadata_backup",
@@ -119,10 +122,12 @@ var goldenDataSourceTypeNames = []string{
 	"rustfs_site_replication_status",
 	"rustfs_storage_info",
 	"rustfs_temporary_accounts",
+	"rustfs_tier_mutation",
 	"rustfs_tiers",
 	"rustfs_tls_certificate_state",
 	"rustfs_user_mfa",
 	"rustfs_users",
+	"rustfs_version_check",
 }
 
 func TestRegisteredResourcesMatchGolden(t *testing.T) {

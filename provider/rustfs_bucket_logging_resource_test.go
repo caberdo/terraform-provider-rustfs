@@ -252,11 +252,14 @@ func TestBucketLoggingResourceLifecyclePaths(t *testing.T) {
 	})
 
 	t.Run("delete reports a server error", func(t *testing.T) {
-		client, _ := routedClient(t, requestRoute{
-			method: http.MethodPut,
-			status: http.StatusForbidden,
-			body:   s3ErrorXML("AccessDenied", "no disable"),
-		})
+		client, _ := routedClient(t,
+			requestRoute{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.0.5"}`},
+			requestRoute{
+				method: http.MethodPut,
+				status: http.StatusForbidden,
+				body:   s3ErrorXML("AccessDenied", "no disable"),
+			},
+		)
 		h := newCRUDHarness(t, NewBucketLoggingResource(), client)
 
 		resp := h.delete(loggingPlan())
@@ -270,11 +273,14 @@ func TestBucketLoggingResourceLifecyclePaths(t *testing.T) {
 			"bucket already gone":        http.StatusNotFound,
 		} {
 			t.Run(name, func(t *testing.T) {
-				client, _ := routedClient(t, requestRoute{
-					method: http.MethodPut,
-					status: status,
-					body:   s3ErrorXML("NoSuchBucket", "gone"),
-				})
+				client, _ := routedClient(t,
+					requestRoute{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.0.5"}`},
+					requestRoute{
+						method: http.MethodPut,
+						status: status,
+						body:   s3ErrorXML("NoSuchBucket", "gone"),
+					},
+				)
 				h := newCRUDHarness(t, NewBucketLoggingResource(), client)
 
 				resp := h.delete(loggingPlan())
@@ -282,6 +288,66 @@ func TestBucketLoggingResourceLifecyclePaths(t *testing.T) {
 				requireNoDiagnostics(t, resp.Diagnostics)
 			})
 		}
+	})
+
+	t.Run("1.1.0 delete uses DELETE ?logging with the logging query", func(t *testing.T) {
+		var gotMethod, gotPath, gotQuery string
+		client := httptestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/rustfs/admin/v3/healthinfo" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"version":"refs/tags/1.1.0"}`))
+				return
+			}
+			gotMethod, gotPath, gotQuery = r.Method, r.URL.EscapedPath(), r.URL.RawQuery
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		h := newCRUDHarness(t, NewBucketLoggingResource(), client)
+
+		resp := h.delete(loggingPlan())
+
+		requireNoDiagnostics(t, resp.Diagnostics)
+		if gotMethod != http.MethodDelete || gotPath != "/tf-test" || gotQuery != "logging=" {
+			t.Errorf("request = %s %s?%s, want DELETE /tf-test?logging=", gotMethod, gotPath, gotQuery)
+		}
+	})
+
+	t.Run("1.1.0 delete uses DELETE ?logging instead of empty PUT", func(t *testing.T) {
+		client, rec := routedClient(t,
+			requestRoute{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.1.0"}`},
+			requestRoute{method: http.MethodDelete, status: http.StatusNoContent},
+		)
+		h := newCRUDHarness(t, NewBucketLoggingResource(), client)
+
+		resp := h.delete(loggingPlan())
+
+		requireNoDiagnostics(t, resp.Diagnostics)
+		rec.assertRequest(t, "DELETE ")
+		rec.assertNoRequest(t, "PUT ")
+	})
+
+	t.Run("1.1.0 delete tolerates a vanished bucket", func(t *testing.T) {
+		client, rec := routedClient(t,
+			requestRoute{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.1.0"}`},
+			requestRoute{method: http.MethodDelete, status: http.StatusNotFound, body: s3ErrorXML("NoSuchBucket", "gone")},
+		)
+		h := newCRUDHarness(t, NewBucketLoggingResource(), client)
+
+		resp := h.delete(loggingPlan())
+
+		requireNoDiagnostics(t, resp.Diagnostics)
+		rec.assertNoRequest(t, "PUT ")
+	})
+
+	t.Run("1.1.0 delete reports a server error", func(t *testing.T) {
+		client, _ := routedClient(t,
+			requestRoute{method: http.MethodGet, pathContains: "healthinfo", status: http.StatusOK, body: `{"version":"refs/tags/1.1.0"}`},
+			requestRoute{method: http.MethodDelete, status: http.StatusForbidden, body: s3ErrorXML("AccessDenied", "no canonical disable")},
+		)
+		h := newCRUDHarness(t, NewBucketLoggingResource(), client)
+
+		resp := h.delete(loggingPlan())
+
+		assertErrorDiagnostic(t, resp.Diagnostics, "Error deleting bucket logging configuration", "no canonical disable")
 	})
 }
 
