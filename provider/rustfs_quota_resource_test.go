@@ -41,6 +41,8 @@ func TestAccQuotaResource_basic(t *testing.T) {
 				ImportState:                          true,
 				ImportStateVerify:                    true,
 				ImportStateVerifyIdentifierAttribute: "bucket",
+				// metadata_reload is a mutation-only 1.1.0 report; GET omits it.
+				ImportStateVerifyIgnore: []string{"metadata_reload"},
 			},
 		},
 	})
@@ -135,6 +137,8 @@ func TestAccQuotaResource_update(t *testing.T) {
 				ImportState:                          true,
 				ImportStateVerify:                    true,
 				ImportStateVerifyIdentifierAttribute: "bucket",
+				// metadata_reload is a mutation-only 1.1.0 report; GET omits it.
+				ImportStateVerifyIgnore: []string{"metadata_reload"},
 			},
 		},
 	})
