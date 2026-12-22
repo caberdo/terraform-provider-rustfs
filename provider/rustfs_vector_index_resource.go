@@ -150,12 +150,29 @@ func sanitizeVectorTextSearchConfigs(fields []vectorTextSearchConfigModel) []vec
 	return cleaned
 }
 
+func uniqueStrings(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(values))
+	unique := make([]string, 0, len(values))
+	for _, value := range values {
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		unique = append(unique, value)
+	}
+	return unique
+}
+
 // sanitizeVectorIndexStringSet resolves an unknown or null string set to null
 // and drops unknown/null elements from a known set while preserving a known
 // empty set.
-func sanitizeVectorIndexStringSet(set types.Set) types.Set {
+func sanitizeVectorIndexStringSet(set types.Set) (types.Set, diag.Diagnostics) {
+	var diags diag.Diagnostics
 	if set.IsUnknown() || set.IsNull() {
-		return types.SetNull(types.StringType)
+		return types.SetNull(types.StringType), diags
 	}
 	elements := set.Elements()
 	cleaned := make([]attr.Value, 0, len(elements))
@@ -169,9 +186,11 @@ func sanitizeVectorIndexStringSet(set types.Set) types.Set {
 		cleaned = append(cleaned, element)
 	}
 	if !changed {
-		return set
+		return set, diags
 	}
-	return types.SetValueMust(types.StringType, cleaned)
+	cleanedSet, setDiags := types.SetValue(types.StringType, cleaned)
+	diags.Append(setDiags...)
+	return cleanedSet, diags
 }
 
 // vectorIndexMetadataFromObject decodes a known metadata_configuration object
@@ -214,7 +233,11 @@ func vectorIndexMetadataObject(ctx context.Context, metadata *vectorIndexMetadat
 	if metadata == nil {
 		return types.ObjectNull(vectorIndexMetadataAttrTypes), diags
 	}
-	keys := sanitizeVectorIndexStringSet(metadata.NonFilterableMetadataKeys)
+	keys, keyDiags := sanitizeVectorIndexStringSet(metadata.NonFilterableMetadataKeys)
+	diags.Append(keyDiags...)
+	if diags.HasError() {
+		return types.ObjectNull(vectorIndexMetadataAttrTypes), diags
+	}
 	fields := metadata.TextSearchConfigurations
 	if fields.IsUnknown() {
 		fields = types.SetNull(vectorTextSearchConfigObjectType)
@@ -341,6 +364,153 @@ func (uniqueVectorTextSearchKeysValidator) ValidateSet(_ context.Context, req va
 	}
 }
 
+// vectorIndexMetadataPlanModifier handles the Optional+Computed fields of
+// metadata_configuration without nested attribute plan modifiers inside the
+// text_search_configurations set. The framework pairs nested set elements to
+// state by index, which can mis-pair when elements carry unknown values; this
+// modifier resolves unknown language/status fields by matching each planned
+// entry's metadata_key against the prior state instead, then decides
+// RequiresReplace from the resolved object.
+type vectorIndexMetadataPlanModifier struct{}
+
+var _ planmodifier.Object = vectorIndexMetadataPlanModifier{}
+
+func (vectorIndexMetadataPlanModifier) Description(_ context.Context) string {
+	return "Copies prior metadata values by metadata_key, then requires replacement when the resolved metadata configuration changes."
+}
+
+func (m vectorIndexMetadataPlanModifier) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (vectorIndexMetadataPlanModifier) PlanModifyObject(ctx context.Context, req planmodifier.ObjectRequest, resp *planmodifier.ObjectResponse) {
+	// Nothing to preserve on create (no prior state) or destroy (null plan).
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+
+	plan := req.PlanValue
+	state := req.StateValue
+	if plan.IsUnknown() {
+		// The block was omitted: preserve the prior state or server-reported
+		// block, mirroring UseStateForUnknown on the object itself.
+		resp.PlanValue = state
+		return
+	}
+	if plan.IsNull() {
+		if !plan.Equal(state) {
+			resp.RequiresReplace = true
+		}
+		return
+	}
+	if state.IsNull() || state.IsUnknown() {
+		if !plan.Equal(state) {
+			resp.RequiresReplace = true
+		}
+		return
+	}
+
+	resolved, diags := resolveVectorIndexMetadataPlan(ctx, plan, state)
+	resp.Diagnostics.Append(diags...)
+	if diags.HasError() {
+		return
+	}
+	resp.PlanValue = resolved
+	if !resolved.Equal(state) {
+		resp.RequiresReplace = true
+	}
+}
+
+func textSearchConfigStateByKey(ctx context.Context, object types.Object) (map[string]types.Object, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	byKey := map[string]types.Object{}
+	attrs, setDiags := vectorIndexMetadataFromObject(ctx, object)
+	diags.Append(setDiags...)
+	if diags.HasError() || attrs == nil {
+		return byKey, diags
+	}
+	if attrs.TextSearchConfigurations.IsNull() || attrs.TextSearchConfigurations.IsUnknown() {
+		return byKey, diags
+	}
+	for _, element := range attrs.TextSearchConfigurations.Elements() {
+		entry, ok := element.(types.Object)
+		if !ok || entry.IsNull() || entry.IsUnknown() {
+			continue
+		}
+		key, ok := entry.Attributes()["metadata_key"].(types.String)
+		if !ok || key.IsNull() || key.IsUnknown() {
+			continue
+		}
+		byKey[key.ValueString()] = entry
+	}
+	return byKey, diags
+}
+
+// resolveVectorIndexMetadataPlan copies known prior language/status values into
+// planned text_search_configuration entries with unknown values, matching on
+// metadata_key rather than set element index.
+func resolveVectorIndexMetadataPlan(ctx context.Context, plan, state types.Object) (types.Object, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	planAttrs := plan.Attributes()
+	stateEntries, stateDiags := textSearchConfigStateByKey(ctx, state)
+	diags.Append(stateDiags...)
+	if diags.HasError() {
+		return plan, diags
+	}
+
+	planText, ok := planAttrs["text_search_configurations"].(types.Set)
+	if !ok || planText.IsNull() || planText.IsUnknown() {
+		return plan, diags
+	}
+	elements := make([]attr.Value, 0, len(planText.Elements()))
+	for _, element := range planText.Elements() {
+		entry, ok := element.(types.Object)
+		if !ok || entry.IsNull() || entry.IsUnknown() {
+			elements = append(elements, element)
+			continue
+		}
+		attrs := entry.Attributes()
+		key, ok := attrs["metadata_key"].(types.String)
+		if !ok || key.IsNull() || key.IsUnknown() {
+			elements = append(elements, element)
+			continue
+		}
+		prior, found := stateEntries[key.ValueString()]
+		if !found {
+			elements = append(elements, element)
+			continue
+		}
+		priorAttrs := prior.Attributes()
+		if language, ok := attrs["language"].(types.String); ok && language.IsUnknown() {
+			if priorLanguage, ok := priorAttrs["language"].(types.String); ok && !priorLanguage.IsUnknown() {
+				attrs["language"] = priorLanguage
+			}
+		}
+		if status, ok := attrs["status"].(types.String); ok && status.IsUnknown() {
+			if priorStatus, ok := priorAttrs["status"].(types.String); ok && !priorStatus.IsUnknown() {
+				attrs["status"] = priorStatus
+			}
+		}
+		resolved, entryDiags := types.ObjectValue(vectorTextSearchConfigAttrTypes, attrs)
+		diags.Append(entryDiags...)
+		if diags.HasError() {
+			return plan, diags
+		}
+		elements = append(elements, resolved)
+	}
+	resolvedSet, setDiags := types.SetValue(vectorTextSearchConfigObjectType, elements)
+	diags.Append(setDiags...)
+	if diags.HasError() {
+		return plan, diags
+	}
+	object, objectDiags := types.ObjectValue(vectorIndexMetadataAttrTypes, map[string]attr.Value{
+		"non_filterable_metadata_keys": planAttrs["non_filterable_metadata_keys"],
+		"text_search_configurations":   resolvedSet,
+	})
+	diags.Append(objectDiags...)
+	return object, diags
+}
+
 func (r *vectorIndexResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
 	resp.TypeName = req.ProviderTypeName + "_vector_index"
 }
@@ -436,8 +606,7 @@ func (r *vectorIndexResource) Schema(_ context.Context, _ resource.SchemaRequest
 					"(or the server-reported block) instead of clearing it, so removal does not plan a " +
 					"replacement. Changing a configured field forces a new index.",
 				PlanModifiers: []planmodifier.Object{
-					objectplanmodifier.UseStateForUnknown(),
-					objectplanmodifier.RequiresReplace(),
+					vectorIndexMetadataPlanModifier{},
 				},
 				Attributes: map[string]schema.Attribute{
 					"non_filterable_metadata_keys": schema.SetAttribute{
@@ -479,17 +648,11 @@ func (r *vectorIndexResource) Schema(_ context.Context, _ resource.SchemaRequest
 									Validators: []validator.String{
 										stringvalidator.OneOf(vectorTextSearchLanguages...),
 									},
-									PlanModifiers: []planmodifier.String{
-										stringplanmodifier.UseStateForUnknown(),
-									},
 								},
 								"status": schema.StringAttribute{
 									Computed: true,
 									Description: "Analyzer status assigned by the server, for example `ACTIVE` or " +
 										"`BUILDING`. The server rejects a client-supplied status.",
-									PlanModifiers: []planmodifier.String{
-										stringplanmodifier.UseStateForUnknown(),
-									},
 								},
 							},
 						},
@@ -616,6 +779,16 @@ func buildCreateVectorIndexInput(ctx context.Context, plan vectorIndexModel) (ru
 				}
 				config.TextSearchConfigurations = append(config.TextSearchConfigurations, item)
 			}
+			sort.Slice(config.TextSearchConfigurations, func(i, j int) bool {
+				left, right := config.TextSearchConfigurations[i], config.TextSearchConfigurations[j]
+				if left.MetadataKey != right.MetadataKey {
+					return left.MetadataKey < right.MetadataKey
+				}
+				if left.Language != right.Language {
+					return left.Language < right.Language
+				}
+				return left.Status < right.Status
+			})
 		}
 		input.MetadataConfiguration = config
 	}
@@ -710,11 +883,38 @@ func applyVectorIndexMetadata(ctx context.Context, model *vectorIndexModel, inco
 			TextSearchConfigurations:  types.SetNull(vectorTextSearchConfigObjectType),
 		}
 		if existing != nil && !existing.NonFilterableMetadataKeys.IsNull() && !existing.NonFilterableMetadataKeys.IsUnknown() {
-			// Preserve configured keys (including a known empty set) when the
-			// server normalizes, deduplicates, subsets or reorders them.
-			metadata.NonFilterableMetadataKeys = existing.NonFilterableMetadataKeys
+			existingKeys := stringSliceFromSet(ctx, existing.NonFilterableMetadataKeys)
+			incomingKeys := uniqueStrings(incoming.NonFilterableMetadataKeys)
+			normalized := len(incomingKeys) == 0
+			if !normalized {
+				existingKeySet := make(map[string]struct{}, len(existingKeys))
+				for _, key := range existingKeys {
+					existingKeySet[key] = struct{}{}
+				}
+				normalized = true
+				for _, key := range incomingKeys {
+					if _, ok := existingKeySet[key]; !ok {
+						normalized = false
+						break
+					}
+				}
+			}
+			if normalized {
+				// Preserve configured keys (including a known empty set) when the
+				// server normalizes, deduplicates, subsets or reorders them.
+				metadata.NonFilterableMetadataKeys = existing.NonFilterableMetadataKeys
+			} else {
+				// The server reported a key that was not configured: adopt the
+				// server set so out-of-band drift is visible to the next plan.
+				keys, keyDiags := types.SetValueFrom(ctx, types.StringType, incomingKeys)
+				diags.Append(keyDiags...)
+				if diags.HasError() {
+					return diags
+				}
+				metadata.NonFilterableMetadataKeys = keys
+			}
 		} else if len(incoming.NonFilterableMetadataKeys) > 0 {
-			keys, keyDiags := types.SetValueFrom(ctx, types.StringType, incoming.NonFilterableMetadataKeys)
+			keys, keyDiags := types.SetValueFrom(ctx, types.StringType, uniqueStrings(incoming.NonFilterableMetadataKeys))
 			diags.Append(keyDiags...)
 			if diags.HasError() {
 				return diags
@@ -723,46 +923,37 @@ func applyVectorIndexMetadata(ctx context.Context, model *vectorIndexModel, inco
 		}
 
 		existingFieldsKnown := false
-		var existingFields []vectorTextSearchConfigModel
+		existingByKey := map[string]vectorTextSearchConfigModel{}
 		if existing != nil && !existing.TextSearchConfigurations.IsNull() && !existing.TextSearchConfigurations.IsUnknown() {
 			existingFieldsKnown = true
-			var fieldsDiags diag.Diagnostics
-			existingFields, fieldsDiags = vectorTextSearchConfigsFromSet(ctx, existing.TextSearchConfigurations)
+			existingFields, fieldsDiags := vectorTextSearchConfigsFromSet(ctx, existing.TextSearchConfigurations)
 			diags.Append(fieldsDiags...)
 			if diags.HasError() {
 				return diags
 			}
+			for _, prior := range existingFields {
+				if prior.MetadataKey.IsNull() || prior.MetadataKey.IsUnknown() {
+					continue
+				}
+				existingByKey[prior.MetadataKey.ValueString()] = prior
+			}
 		}
 		if len(incoming.TextSearchConfigurations) > 0 {
-			incomingByKey := make(map[string]rustfs.VectorTextSearchConfiguration, len(incoming.TextSearchConfigurations))
-			for _, field := range incoming.TextSearchConfigurations {
-				incomingByKey[field.MetadataKey] = field
-			}
+			// Adopt the server-reported key set so added, replaced or removed
+			// entries surface as drift, while preserving known language/status
+			// values for keys the server still reports.
 			seen := make(map[string]struct{}, len(incoming.TextSearchConfigurations))
-			merged := make([]vectorTextSearchConfigModel, 0, len(existingFields)+len(incoming.TextSearchConfigurations))
-			if existingFieldsKnown {
-				for _, prior := range existingFields {
-					if prior.MetadataKey.IsNull() || prior.MetadataKey.IsUnknown() {
-						continue
-					}
-					key := prior.MetadataKey.ValueString()
-					if field, ok := incomingByKey[key]; ok {
-						merged = append(merged, mergeVectorTextSearchConfig(prior, field))
-						seen[key] = struct{}{}
-						continue
-					}
-					// Preserve a configured field the server omitted.
-					if preserved, ok := sanitizeVectorTextSearchConfig(prior); ok {
-						merged = append(merged, preserved)
-					}
-				}
-			}
+			merged := make([]vectorTextSearchConfigModel, 0, len(incoming.TextSearchConfigurations))
 			for _, field := range incoming.TextSearchConfigurations {
 				if _, ok := seen[field.MetadataKey]; ok {
 					continue
 				}
 				seen[field.MetadataKey] = struct{}{}
-				merged = append(merged, mergeVectorTextSearchConfig(vectorTextSearchConfigModel{}, field))
+				prior, ok := existingByKey[field.MetadataKey]
+				if !ok {
+					prior = vectorTextSearchConfigModel{}
+				}
+				merged = append(merged, mergeVectorTextSearchConfig(prior, field))
 			}
 			fieldsSet, mergeDiags := vectorTextSearchConfigSetFromSlice(ctx, merged)
 			diags.Append(mergeDiags...)

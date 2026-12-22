@@ -104,6 +104,22 @@ func TestVectorBucketResourceLifecyclePaths(t *testing.T) {
 		}
 	})
 
+	t.Run("create: server-reported name mismatch is a clear diagnostic", func(t *testing.T) {
+		const differentNameJSON = `{"vectorBucket":{"vectorBucketName":"vectors-b","vectorBucketArn":"arn:aws:s3vectors:us-east-1::bucket/vectors-b","creationTime":1700000000.0}}`
+		client, _ := routedClient(t, vectorRoutes(
+			vectorRoute(http.MethodPost, "/CreateVectorBucket", http.StatusOK, `{"vectorBucketArn":"arn:aws:s3vectors:us-east-1::bucket/vectors-a"}`),
+			vectorRoute(http.MethodPost, "/GetVectorBucket", http.StatusOK, differentNameJSON),
+		)...)
+		h := newCRUDHarness(t, NewVectorBucketResource(), client)
+		plan := vectorBucketCreatePlan()
+
+		resp := h.create(plan)
+
+		assertErrorDiagnostic(t, resp.Diagnostics, "Unexpected vector bucket name", "vectors-a")
+		assertDiagnosticDetail(t, resp.Diagnostics, "vectors-b")
+		h.assertNoPartialState(resp, plan)
+	})
+
 	t.Run("create: old server is refused before any request", func(t *testing.T) {
 		client, recorder := routedClient(t, vectorTestRoutes("refs/tags/1.0.7")...)
 		h := newCRUDHarness(t, NewVectorBucketResource(), client)

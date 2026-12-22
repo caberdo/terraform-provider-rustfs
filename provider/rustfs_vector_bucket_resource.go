@@ -140,6 +140,16 @@ func (r *vectorBucketResource) Create(ctx context.Context, req resource.CreateRe
 		return
 	}
 
+	if bucket.Name != name {
+		resp.Diagnostics.AddError(
+			"Unexpected vector bucket name",
+			fmt.Sprintf("Vector bucket %q was created, but the server reported bucket name %q. "+
+				"A create must return the configured name; import canonicalizes ARN selectors separately.",
+				name, bucket.Name),
+		)
+		return
+	}
+
 	plan.Name = types.StringValue(bucket.Name)
 	plan.Id = types.StringValue(bucket.Name)
 	plan.ARN = types.StringValue(bucket.ARN)

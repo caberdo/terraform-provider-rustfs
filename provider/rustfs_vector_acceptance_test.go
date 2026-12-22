@@ -339,6 +339,193 @@ func TestAccVectorIndexResource(t *testing.T) {
 	})
 }
 
+func testAccVectorIndexTextSearchConfig(bucketName string, entries string, extra string) string {
+	return testAccProviderConfig() + fmt.Sprintf(`
+resource "rustfs_vector_index" "test" {
+  vector_bucket   = %q
+  name            = "text-index"
+  dimension       = 4
+  distance_metric = "cosine"
+
+  metadata_configuration = {
+    non_filterable_metadata_keys = ["private", "internal"]
+    text_search_configurations = [
+%s
+    ]
+  }
+%s
+}
+`, bucketName, entries, extra)
+}
+
+const testAccVectorTextSearchEntriesOrdered = `      {
+        metadata_key = "body"
+        language     = "fr"
+      },
+      {
+        metadata_key = "title"
+        language     = "en"
+      },
+      {
+        metadata_key = "summary"
+      },`
+
+const testAccVectorTextSearchEntriesReordered = `      {
+        metadata_key = "summary"
+      },
+      {
+        metadata_key = "title"
+        language     = "en"
+      },
+      {
+        metadata_key = "body"
+        language     = "fr"
+      },`
+
+const testAccVectorTextSearchEntriesOmittedLanguage = `      {
+        metadata_key = "title"
+      },
+      {
+        metadata_key = "body"
+      },
+      {
+        metadata_key = "summary"
+      },`
+
+func TestAccVectorIndexTextSearchSetPlanning(t *testing.T) {
+	testAccSkipUnlessVectorVectors(t)
+	bucketName := fmt.Sprintf("tf-test-vector-sets-%d", acctest.RandInt())
+	testAccCreateVectorBucket(t, bucketName)
+	resourceName := "rustfs_vector_index.test"
+	orderedConfig := testAccVectorIndexTextSearchConfig(bucketName, testAccVectorTextSearchEntriesOrdered, "")
+	reorderedConfig := testAccVectorIndexTextSearchConfig(bucketName, testAccVectorTextSearchEntriesReordered, "")
+	omittedLanguageConfig := testAccVectorIndexTextSearchConfig(bucketName, testAccVectorTextSearchEntriesOmittedLanguage, "")
+	expectNoChanges := resource.ConfigPlanChecks{
+		PostApplyPreRefresh: []plancheck.PlanCheck{
+			plancheck.ExpectEmptyPlan(),
+			plancheck.ExpectResourceAction(resourceName, plancheck.ResourceActionNoop),
+		},
+	}
+
+	resource.ParallelTest(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: orderedConfig,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "name", "text-index"),
+					resource.TestCheckResourceAttr(resourceName, "metadata_configuration.non_filterable_metadata_keys.#", "2"),
+					resource.TestCheckResourceAttr(resourceName, "metadata_configuration.text_search_configurations.#", "3"),
+					resource.TestCheckTypeSetElemNestedAttrs(resourceName,
+						"metadata_configuration.text_search_configurations.*", map[string]string{
+							"metadata_key": "body",
+							"language":     "fr",
+						}),
+					resource.TestCheckTypeSetElemNestedAttrs(resourceName,
+						"metadata_configuration.text_search_configurations.*", map[string]string{
+							"metadata_key": "title",
+							"language":     "en",
+						}),
+					resource.TestCheckTypeSetElemNestedAttrs(resourceName,
+						"metadata_configuration.text_search_configurations.*", map[string]string{
+							"metadata_key": "summary",
+							"status":       "ACTIVE",
+						}),
+				),
+			},
+			{
+				Config:             orderedConfig,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+				ConfigPlanChecks:   expectNoChanges,
+			},
+			{
+				// Reordering the configured set entries must not change the plan.
+				Config:             reorderedConfig,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+				ConfigPlanChecks:   expectNoChanges,
+			},
+			{
+				// Omitting language on entries that had an explicit value preserves
+				// the prior state value (Optional+Computed) instead of clearing it.
+				Config:             omittedLanguageConfig,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+				ConfigPlanChecks:   expectNoChanges,
+			},
+			{
+				Config: reorderedConfig,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "metadata_configuration.non_filterable_metadata_keys.#", "2"),
+					resource.TestCheckResourceAttr(resourceName, "metadata_configuration.text_search_configurations.#", "3"),
+					resource.TestCheckTypeSetElemNestedAttrs(resourceName,
+						"metadata_configuration.text_search_configurations.*", map[string]string{
+							"metadata_key": "body",
+							"language":     "fr",
+						}),
+					resource.TestCheckTypeSetElemNestedAttrs(resourceName,
+						"metadata_configuration.text_search_configurations.*", map[string]string{
+							"metadata_key": "title",
+							"language":     "en",
+						}),
+				),
+			},
+		},
+	})
+}
+
+func testAccVectorIndexEmptyMetadataConfig(bucketName string) string {
+	return testAccProviderConfig() + fmt.Sprintf(`
+resource "rustfs_vector_index" "empty" {
+  vector_bucket   = %q
+  name            = "empty-metadata-index"
+  dimension       = 3
+  distance_metric = "euclidean"
+
+  metadata_configuration = {
+    non_filterable_metadata_keys = []
+    text_search_configurations   = []
+  }
+}
+`, bucketName)
+}
+
+func TestAccVectorIndexExplicitEmptyMetadata(t *testing.T) {
+	testAccSkipUnlessVectorVectors(t)
+	bucketName := fmt.Sprintf("tf-test-vector-empty-%d", acctest.RandInt())
+	testAccCreateVectorBucket(t, bucketName)
+	resourceName := "rustfs_vector_index.empty"
+	cfg := testAccVectorIndexEmptyMetadataConfig(bucketName)
+
+	resource.ParallelTest(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "name", "empty-metadata-index"),
+					resource.TestCheckResourceAttr(resourceName, "metadata_configuration.non_filterable_metadata_keys.#", "0"),
+					resource.TestCheckResourceAttr(resourceName, "metadata_configuration.text_search_configurations.#", "0"),
+				),
+			},
+			{
+				Config:             cfg,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PostApplyPreRefresh: []plancheck.PlanCheck{
+						plancheck.ExpectEmptyPlan(),
+						plancheck.ExpectResourceAction(resourceName, plancheck.ResourceActionNoop),
+					},
+				},
+			},
+		},
+	})
+}
+
 func testAccDeleteVectorIndexOutOfBand(t *testing.T, bucketName, indexName string) resource.TestCheckFunc {
 	t.Helper()
 	return func(*terraform.State) error {
