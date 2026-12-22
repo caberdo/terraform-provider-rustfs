@@ -25,3 +25,7 @@ resource "rustfs_quota" "example" {
 
 - `bucket` (String) Name of the bucket
 - `quota` (Number) Bytes of the quota
+
+### Read-Only
+
+- `metadata_reload` (String) Status of the peer metadata reload reported by RustFS 1.1.0 after the last set or clear: `complete`, `incomplete` or `unknown`. Server-reported and read-only; it cannot be configured and is never sent in a request. Null on older servers and after a refresh, because GET does not report the field.

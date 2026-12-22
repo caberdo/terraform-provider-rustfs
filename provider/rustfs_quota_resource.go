@@ -128,8 +128,9 @@ type quotaResource struct {
 }
 
 type quotaResourceModel struct {
-	Bucket types.String `tfsdk:"bucket"`
-	Quota  types.Int64  `tfsdk:"quota"`
+	Bucket         types.String `tfsdk:"bucket"`
+	Quota          types.Int64  `tfsdk:"quota"`
+	MetadataReload types.String `tfsdk:"metadata_reload"`
 }
 
 // Metadata returns the resource type name.
@@ -151,8 +152,22 @@ func (r *quotaResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 				Required:    true,
 				Description: "Bytes of the quota",
 			},
+			"metadata_reload": schema.StringAttribute{
+				Computed: true,
+				Description: "Status of the peer metadata reload reported by RustFS 1.1.0 after the last set or " +
+					"clear: `complete`, `incomplete` or `unknown`. Server-reported and read-only; it cannot be " +
+					"configured and is never sent in a request. Null on older servers and after a refresh, " +
+					"because GET does not report the field.",
+			},
 		},
 	}
+}
+
+func metadataReloadValue(status string) types.String {
+	if status == "" {
+		return types.StringNull()
+	}
+	return types.StringValue(status)
 }
 
 func (r *quotaResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -181,7 +196,7 @@ func (r *quotaResource) Create(ctx context.Context, req resource.CreateRequest, 
 		return
 	}
 	q := rustfs.Quota{Bucket: plan.Bucket.ValueString(), Quota: int(plan.Quota.ValueInt64()), Quota_Type: "HARD"}
-	_, err := quotaSetWithRetry(ctx, q, r.client.RustClient.SetQuota)
+	set, err := quotaSetWithRetry(ctx, q, r.client.RustClient.SetQuota)
 	if err != nil {
 		resp.Diagnostics.AddError(
 			"Error creating bucket quota",
@@ -189,6 +204,7 @@ func (r *quotaResource) Create(ctx context.Context, req resource.CreateRequest, 
 		)
 		return
 	}
+	plan.MetadataReload = metadataReloadValue(set.MetadataReload)
 	tflog.Trace(ctx, "created a resource")
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
@@ -221,6 +237,7 @@ func (r *quotaResource) Read(ctx context.Context, req resource.ReadRequest, resp
 	}
 	// Save update status
 	state.Quota = types.Int64Value(int64(read.Quota))
+	state.MetadataReload = metadataReloadValue(read.MetadataReload)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -246,6 +263,7 @@ func (r *quotaResource) Update(ctx context.Context, req resource.UpdateRequest, 
 		return
 	}
 	plan.Quota = types.Int64Value(int64(read.Quota))
+	plan.MetadataReload = metadataReloadValue(read.MetadataReload)
 	diags = resp.State.Set(ctx, plan)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
@@ -264,7 +282,7 @@ func (r *quotaResource) Delete(ctx context.Context, req resource.DeleteRequest, 
 		return
 	}
 
-	err := r.client.RustClient.DeletQuota(ctx, data.Bucket.ValueString())
+	_, err := r.client.RustClient.DeleteQuota(ctx, data.Bucket.ValueString())
 	if err != nil {
 		if quotaBucketGone(err) {
 			// The bucket is already gone, so its quota is too: the desired end

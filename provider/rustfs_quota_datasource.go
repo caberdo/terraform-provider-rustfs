@@ -29,9 +29,10 @@ type quotaDataSource struct {
 
 // quotaDataSourceModel maps the data source schema data.
 type quotaDataSourceModel struct {
-	Bucket    types.String `tfsdk:"bucket"`
-	Quota     types.Int64  `tfsdk:"quota"`
-	QuotaType types.String `tfsdk:"quota_type"`
+	Bucket         types.String `tfsdk:"bucket"`
+	Quota          types.Int64  `tfsdk:"quota"`
+	QuotaType      types.String `tfsdk:"quota_type"`
+	MetadataReload types.String `tfsdk:"metadata_reload"`
 }
 
 // Metadata returns the data source type name.
@@ -56,6 +57,10 @@ func (d *quotaDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, 
 			"quota_type": schema.StringAttribute{
 				Computed:    true,
 				Description: "Type of the quota, e.g. HARD",
+			},
+			"metadata_reload": schema.StringAttribute{
+				Computed:    true,
+				Description: "Peer metadata reload status (`complete`, `incomplete` or `unknown`) if the server reports it. Null on GET, which omits the 1.1.0 mutation-only field.",
 			},
 		},
 	}
@@ -96,6 +101,7 @@ func (d *quotaDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 
 	config.Quota = types.Int64Value(int64(quota.Quota))
 	config.QuotaType = types.StringValue(quota.Quota_Type)
+	config.MetadataReload = metadataReloadValue(quota.MetadataReload)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &config)...)
 }
 

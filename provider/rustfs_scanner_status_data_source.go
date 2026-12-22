@@ -62,6 +62,14 @@ type ScannerStatusDataSourceModel struct {
 	HealUnknownCandidateCount  types.Int64  `tfsdk:"heal_unknown_candidate_count"`
 	HealIntegrityState         types.String `tfsdk:"heal_integrity_state"`
 	HealCandidatesJSON         types.String `tfsdk:"heal_candidates_json"`
+
+	DeleteRecoveryPendingKeys          types.Int64 `tfsdk:"delete_recovery_pending_keys"`
+	DeleteRecoveryInFlight             types.Int64 `tfsdk:"delete_recovery_in_flight"`
+	DeleteRecoveryMissingQuorumWaiters types.Int64 `tfsdk:"delete_recovery_missing_quorum_waiters"`
+	DeleteRecoveryBlocked              types.Int64 `tfsdk:"delete_recovery_blocked"`
+	DeleteRecoveryCorrupt              types.Int64 `tfsdk:"delete_recovery_corrupt"`
+	DeleteRecoveryFailed               types.Int64 `tfsdk:"delete_recovery_failed"`
+	DeleteRecoveryRescanPending        types.Bool  `tfsdk:"delete_recovery_rescan_pending"`
 }
 
 // scannerHealCandidatesJSON is the compact JSON form of the heal candidate
@@ -87,8 +95,10 @@ func (d *ScannerStatusDataSource) Schema(_ context.Context, _ datasource.SchemaR
 		"and data-movement pause state. The scanner's tuning knobs stay in the `scanner` subsystem of " +
 		"`rustfs_config` or in the server environment; this data source only observes them. RustFS 1.0.5 " +
 		"adds the usage-publication and heal-observation blocks; on 1.0.1 through 1.0.4 their attributes " +
-		"are null and the read still succeeds. Heal observation is read-only: this data source never " +
-		"starts, pauses or cancels a heal."
+		"are null and the read still succeeds. RustFS 1.1.0 adds the node-local delete-recovery worker " +
+		"snapshot (`delete_recovery_*`), which is null on older servers and until the local store " +
+		"registers its recovery worker. Heal observation and delete recovery are read-only: this data " +
+		"source never starts, pauses or cancels a heal or recovery work."
 	resp.Schema = schema.Schema{
 		Description:         description,
 		MarkdownDescription: description,
@@ -272,6 +282,40 @@ func (d *ScannerStatusDataSource) Schema(_ context.Context, _ datasource.SchemaR
 					"and reason grouping, so a value this provider does not name needs no schema change. Null on " +
 					"RustFS 1.0.1 through 1.0.4; `status_json` carries the whole response.",
 			},
+			"delete_recovery_pending_keys": schema.Int64Attribute{
+				Computed: true,
+				Description: "Distinct delete-recovery keys queued or in flight on this node, including retries, " +
+					"from `delete_recovery_status.pending_keys`. Null on older servers and while no local " +
+					"recovery worker is registered. An empty queue alone does not prove discovery has settled " +
+					"every on-disk record; `status_json` carries the whole block.",
+			},
+			"delete_recovery_in_flight": schema.Int64Attribute{
+				Computed: true,
+				Description: "Delete-recovery keys currently being processed on this node (`in_flight`, a subset " +
+					"of `pending_keys`). Null when the block is absent.",
+			},
+			"delete_recovery_missing_quorum_waiters": schema.Int64Attribute{
+				Computed: true,
+				Description: "Queued delete-recovery keys waiting for quorum participants (" +
+					"`missing_quorum_waiters`). Null when the block is absent.",
+			},
+			"delete_recovery_blocked": schema.Int64Attribute{
+				Computed:    true,
+				Description: "Queued delete-recovery keys blocked by a retry reason (`blocked`). Null when the block is absent.",
+			},
+			"delete_recovery_corrupt": schema.Int64Attribute{
+				Computed:    true,
+				Description: "Queued delete-recovery keys whose evidence is corrupt (`corrupt`). Null when the block is absent.",
+			},
+			"delete_recovery_failed": schema.Int64Attribute{
+				Computed:    true,
+				Description: "Queued delete-recovery keys that failed (`failed`). Null when the block is absent.",
+			},
+			"delete_recovery_rescan_pending": schema.BoolAttribute{
+				Computed: true,
+				Description: "Whether a delete-transaction discovery rescan is outstanding on this node " +
+					"(`rescan_pending`). Null when the block is absent.",
+			},
 		},
 	}
 }
@@ -370,6 +414,16 @@ func (d *ScannerStatusDataSource) Read(ctx context.Context, _ datasource.ReadReq
 			return
 		}
 		state.HealCandidatesJSON = types.StringValue(string(candidates))
+	}
+
+	if recovery := status.DeleteRecoveryStatus; recovery != nil {
+		state.DeleteRecoveryPendingKeys = types.Int64Value(int64(recovery.PendingKeys))
+		state.DeleteRecoveryInFlight = types.Int64Value(int64(recovery.InFlight))
+		state.DeleteRecoveryMissingQuorumWaiters = types.Int64Value(int64(recovery.MissingQuorumWaiters))
+		state.DeleteRecoveryBlocked = types.Int64Value(int64(recovery.Blocked))
+		state.DeleteRecoveryCorrupt = types.Int64Value(int64(recovery.Corrupt))
+		state.DeleteRecoveryFailed = types.Int64Value(int64(recovery.Failed))
+		state.DeleteRecoveryRescanPending = types.BoolValue(recovery.RescanPending)
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)

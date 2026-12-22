@@ -328,8 +328,8 @@ func (r *notificationTargetResource) Update(ctx context.Context, req resource.Up
 }
 
 // Delete resets the notification target to its default configuration and
-// removes the Terraform state. The admin API exposes no plain delete for
-// targets, so destroy goes through the reset endpoint.
+// removes the Terraform state. RustFS 1.1.0 serves a canonical DELETE for
+// targets; on 1.0.x the client falls back to the legacy .../reset alias.
 func (r *notificationTargetResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	var state notificationTargetResourceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)

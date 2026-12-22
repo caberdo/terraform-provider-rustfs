@@ -41,6 +41,22 @@ func endpointOf(srv *httptest.Server) string {
 	return strings.TrimPrefix(srv.URL, "http://")
 }
 
+// serviceReadErrorBody fails every Read so the JSON helper body read branch can
+// be exercised without a real network truncation.
+type serviceReadErrorBody struct{}
+
+func (serviceReadErrorBody) Read([]byte) (int, error) {
+	return 0, errors.New("response body read failed")
+}
+func (serviceReadErrorBody) Close() error { return nil }
+
+// serviceReadErrorTransport adapts a function to an http.RoundTripper.
+type serviceReadErrorTransport func(*http.Request) (*http.Response, error)
+
+func (f serviceReadErrorTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
 // TestServiceClientSigningScopes pins the SigV4 credential scope of the admin
 // client and of ServiceClient instances. The admin scope never changes; a
 // ServiceClient defaults to us-east-1 (never us-east-01) and honours
@@ -338,6 +354,27 @@ func TestServiceClientJSONHelperErrors(t *testing.T) {
 		err := client.GetJSON(context.Background(), "decode", nil, &out)
 		if err == nil || !strings.Contains(err.Error(), "decode response for GET decode") {
 			t.Fatalf("expected a decode error, got %v", err)
+		}
+	})
+
+	t.Run("response body read error", func(t *testing.T) {
+		admin := newServiceTestAdmin(t, "example.invalid:9000", func(c *rustfs.RustfsAdminConfig) {
+			c.HTTPClient = &http.Client{Transport: serviceReadErrorTransport(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       serviceReadErrorBody{},
+				}, nil
+			})}
+		})
+
+		client := admin.ForService(rustfs.ServiceS3Vectors)
+		var out struct{}
+		err := client.GetJSON(context.Background(), "vectors", nil, &out)
+		if err == nil ||
+			!strings.Contains(err.Error(), "read response body for GET vectors") ||
+			!strings.Contains(err.Error(), "response body read failed") {
+			t.Fatalf("expected a body read error, got %v", err)
 		}
 	})
 
