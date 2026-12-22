@@ -1,0 +1,1 @@
+`rustfs_policy` now sorts IAM condition values returned by RustFS before storing them in state. Condition values such as `s3:prefix` are order-insensitive, so this prevents perpetual in-place update plans when the server returns them in a different order.

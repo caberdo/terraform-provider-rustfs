@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sort"
 	"strconv"
 )
 
@@ -66,6 +67,9 @@ func policyConditionValues(raw json.RawMessage) ([]string, error) {
 			}
 			values = append(values, value)
 		}
+		// IAM condition values are an unordered set. RustFS may return list
+		// values in any order, so sort them to keep Terraform state stable.
+		sort.Strings(values)
 		return values, nil
 	}
 
